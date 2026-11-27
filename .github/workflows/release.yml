@@ -23,6 +23,10 @@ jobs:
           ref: ${{ inputs.tag }}
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-release
+          save-if: "true"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
