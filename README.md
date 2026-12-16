@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/seiya058904/Klipu/releases/latest">
-    <img src="resources/brand/klipu-readme-cover.svg" width="100%" alt="Illustrated Klipu cover: a violet clipboard app with a quick-search panel and the Ctrl+Alt+K shortcut" />
+    <img src="resources/brand/klipu-readme-cover.svg" width="100%" alt="Klipu — Copied pages fan out beside the Ctrl Alt K shortcut." />
   </a>
 </p>
 
