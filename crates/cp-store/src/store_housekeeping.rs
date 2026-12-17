@@ -69,11 +69,13 @@ impl Store {
         }
         if let Some(keep) = policy.keep_at_most {
             let excess = (self.count()? - keep).max(0);
-            let doomed = self.ids_where(
-                "pinned = 0 AND deleted_at IS NULL ORDER BY MAX(modified_at, COALESCE(last_used_at, 0)), id LIMIT ?1",
-                &[&excess],
-            )?;
-            swept.over_count = self.erase_all(&doomed, now)?;
+            if excess > 0 {
+                let doomed = self.ids_where(
+                    "pinned = 0 AND deleted_at IS NULL ORDER BY MAX(modified_at, COALESCE(last_used_at, 0)), id LIMIT ?1",
+                    &[&excess],
+                )?;
+                swept.over_count = self.erase_all(&doomed, now)?;
+            }
         }
         if let Some(limit) = policy.bytes_at_most {
             swept.over_bytes = self.evict_until_under(limit, now)?;
@@ -90,7 +92,7 @@ impl Store {
                 return Ok(evicted);
             }
             let candidates = self.eviction_candidates()?;
-            if candidates.len() >= left {
+            if candidates.is_empty() || candidates.len() >= left {
                 return Ok(evicted);
             }
             left = candidates.len();

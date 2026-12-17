@@ -820,6 +820,43 @@ fn everything_the_schema_knows_how_to_keep_crosses_a_backup() {
     );
 }
 
+#[test]
+fn an_imported_image_that_already_has_ocr_does_not_queue_ocr_again() {
+    let (there, store) = somewhere("ocr-src.db");
+    let img = cp_core::item::Item {
+        kind: Some(cp_core::kind::Kind::Image),
+        formats: vec![cp_core::item::Format {
+            id: cp_core::item::SYNTHETIC_IMAGE.into(),
+            payload: cp_core::item::Payload::Inline(vec![0x89, b'P', b'N', b'G']),
+        }],
+    };
+    let id = store.insert_item("img-ocr", &img, "", 1_000).expect("img");
+    store
+        .set_ocr_text(id, "already recognised text", 1_100)
+        .expect("ocr");
+    let backup = there.path().join("ocr.klipubak");
+    write(&store, &backup, 2_000).expect("exported");
+    drop(store);
+
+    let (_here, landed) = somewhere("ocr-dst.db");
+    let brought = bring(&backup, &landed, 3_000, &quietly).expect("imported");
+    assert_eq!(brought.added, 1);
+    assert!(
+        landed
+            .take_pending("ocr", 4_000, 10)
+            .expect("ocr queue")
+            .is_empty(),
+        "ocr is already present and must not be queued again"
+    );
+    assert_eq!(
+        landed
+            .take_pending("thumb", 4_000, 10)
+            .expect("thumb queue")
+            .len(),
+        1
+    );
+}
+
 fn only_row(store: &Store) -> crate::Listed {
     let page = store
         .list(&everything(), Store::PAGE, None)
@@ -925,4 +962,20 @@ fn measured(store: &Store) -> Counted {
         meta: one("SELECT COUNT(*) FROM item_meta"),
         ocr: one("SELECT COUNT(*) FROM items WHERE deleted_at IS NULL AND ocr_text IS NOT NULL"),
     }
+}
+
+#[test]
+fn repeated_content_in_one_backup_is_accounted_for_without_refusals() {
+    let (dir, source) = somewhere("history.db");
+    for i in 0..3 {
+        source
+            .insert_item(&format!("u{i}"), &text("same"), "same", i)
+            .unwrap();
+    }
+    let path = dir.path().join("repeated.klipubak");
+    assert_eq!(write(&source, &path, 10).unwrap().items, 3);
+    let (_dest, landed) = somewhere("history.db");
+    let brought = bring(&path, &landed, 20, &quietly).unwrap();
+    assert_eq!((brought.added, brought.already, brought.refused), (1, 2, 0));
+    assert_eq!(landed.count().unwrap(), 1);
 }

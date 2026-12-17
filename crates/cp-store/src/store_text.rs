@@ -22,13 +22,15 @@ impl Store {
              AND f.format IN ('CF_UNICODETEXT', 'text/plain', 'public.utf8-plain-text', 'public.utf16-plain-text'))",
             &[],
         )?;
-        let mut repaired = 0;
-        for id in ids {
-            if let Some(item) = self.item(id)? {
-                repaired += usize::from(self.repair_item_search(id, &item)?);
+        self.all_or_nothing(|| {
+            let mut repaired = 0;
+            for id in ids {
+                if let Some(item) = self.item(id)? {
+                    repaired += usize::from(self.repair_item_search(id, &item)?);
+                }
             }
-        }
-        Ok(repaired)
+            Ok(repaired)
+        })
     }
 
     pub(crate) fn repair_item_search(&self, id: i64, item: &Item) -> Result<bool> {

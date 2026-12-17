@@ -25,28 +25,29 @@ pub fn migrate(db: &Connection) -> crate::Result<bool> {
     if found == SCHEMA_VERSION {
         return Ok(false);
     }
-    db.execute_batch("BEGIN IMMEDIATE;")?;
-    added_columns(db)?;
-    if ordering_indexes_are_stale(db)? {
-        db.execute_batch(
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    added_columns(&tx)?;
+    if ordering_indexes_are_stale(&tx)? {
+        tx.execute_batch(
             "DROP INDEX IF EXISTS items_by_recency;
              DROP INDEX IF EXISTS items_by_kind;",
         )?;
     }
-    db.execute_batch(ORDERING_INDEXES)?;
+    tx.execute_batch(ORDERING_INDEXES)?;
     if found < 3 {
-        db.execute_batch("INSERT INTO items_fts(items_fts) VALUES ('optimize');")?;
+        tx.execute_batch("INSERT INTO items_fts(items_fts) VALUES ('optimize');")?;
     }
     if found < 5 {
-        db.execute_batch(&format!(
+        tx.execute_batch(&format!(
             "DROP TRIGGER IF EXISTS items_au; {SEARCH_TRIGGER}"
         ))?;
     }
-    if holds_a_promised_path(db)? {
-        db.execute_batch(DIGEST_INSTEAD_OF_A_PATH)?;
+    if holds_a_promised_path(&tx)? {
+        tx.execute_batch(DIGEST_INSTEAD_OF_A_PATH)?;
     }
-    db.execute_batch(FORMAT_INDEXES)?;
-    db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+    tx.execute_batch(FORMAT_INDEXES)?;
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    tx.commit()?;
     Ok(true)
 }
 

@@ -1,4 +1,7 @@
-use crate::seek::{EVERYWHERE, encode, fts_expression, rank_of, teach, terms_for};
+use crate::seek::{
+    EVERYWHERE, VocabCache, bound_key, encode, fts_expression, guessed, has_exact_match, page_sql,
+    preview_chars, rank_of, ranked_sql, teach, terms_for,
+};
 use crate::{Error, Result};
 use cp_core::item::{Item, Payload};
 use cp_core::kind::Kind;
@@ -295,6 +298,7 @@ pub struct Store {
     db: Connection,
     blobs: Option<crate::Blobs>,
     exposure: Restricted,
+    vocab: std::cell::RefCell<Option<VocabCache>>,
 }
 
 impl Store {
@@ -314,6 +318,7 @@ impl Store {
             db,
             blobs: None,
             exposure: Restricted::Mode(0o600),
+            vocab: std::cell::RefCell::new(None),
         })
     }
 
@@ -323,6 +328,7 @@ impl Store {
             restrict(parent, 0o700)?;
         }
         let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
         crate::schema::refuse_future(&db)?;
         crate::schema::create(&db)?;
         crate::schema::migrate(&db)?;
@@ -341,6 +347,7 @@ impl Store {
             db,
             blobs,
             exposure,
+            vocab: std::cell::RefCell::new(None),
         })
     }
 
@@ -394,40 +401,52 @@ impl Store {
         if cp_core::item::placement(text.len()) == cp_core::item::Placement::Refused {
             return Err(Error::TooBig { size: text.len() });
         }
-        let hash = Item::plain(text).fingerprint() as i64;
+        let hash = cp_core::hash::content_hash_slices(&[
+            cp_core::item::SYNTHETIC_TEXT.as_bytes(),
+            &[0],
+            text.as_bytes(),
+            &[0],
+        ]) as i64;
         let kind = cp_core::kind::classify_text(text).as_str();
-        self.db.execute(
-            "INSERT INTO items (uuid, kind, preview_text, created_at, modified_at, updated_at,
-                                content_hash, search_text)
-             VALUES (?1, ?6, ?2, ?3, ?3, ?3, ?4, ?5)",
-            params![uuid, head_of(text), created_at, hash, fold(text), kind],
-        )?;
+        self.db
+            .prepare_cached(
+                "INSERT INTO items (uuid, kind, preview_text, created_at, modified_at, updated_at,
+                                    content_hash, search_text)
+                 VALUES (?1, ?6, ?2, ?3, ?3, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                uuid,
+                head_of(text),
+                created_at,
+                hash,
+                fold(text),
+                kind
+            ])?;
         Ok(self.db.last_insert_rowid())
     }
 
     pub fn reactivate(&self, id: i64, at: i64) -> Result<()> {
-        self.db.execute(
-            "UPDATE items SET modified_at = ?2, updated_at = ?2 WHERE id = ?1",
-            params![id, at],
-        )?;
+        self.db
+            .prepare_cached("UPDATE items SET modified_at = ?2, updated_at = ?2 WHERE id = ?1")?
+            .execute(params![id, at])?;
         Ok(())
     }
 
     pub fn record_paste(&self, id: i64, at: i64) -> Result<()> {
-        self.db.execute(
-            "UPDATE items
-             SET last_used_at = ?2, updated_at = ?2, paste_count = paste_count + 1
-             WHERE id = ?1",
-            params![id, at],
-        )?;
+        self.db
+            .prepare_cached(
+                "UPDATE items
+                 SET last_used_at = ?2, updated_at = ?2, paste_count = paste_count + 1
+                 WHERE id = ?1",
+            )?
+            .execute(params![id, at])?;
         Ok(())
     }
 
     pub fn set_color(&self, id: i64, color: i64, at: i64) -> Result<()> {
-        self.db.execute(
-            "UPDATE items SET card_color = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, color, at],
-        )?;
+        self.db
+            .prepare_cached("UPDATE items SET card_color = ?2, updated_at = ?3 WHERE id = ?1")?
+            .execute(params![id, color, at])?;
         Ok(())
     }
 
@@ -673,6 +692,25 @@ impl Store {
         created_at: i64,
         more: &More<'_>,
     ) -> Result<i64> {
+        self.insert_hashed(
+            uuid,
+            item,
+            preview,
+            created_at,
+            more,
+            item.fingerprint() as i64,
+        )
+    }
+
+    fn insert_hashed(
+        &self,
+        uuid: &str,
+        item: &Item,
+        preview: &str,
+        created_at: i64,
+        more: &More<'_>,
+        hash: i64,
+    ) -> Result<i64> {
         if self.blobs.is_none()
             && let Some(oversized) = item.oversized_format()
         {
@@ -681,20 +719,22 @@ impl Store {
                 size: oversized.1,
             });
         }
-        let hash = item.fingerprint() as i64;
         let kind = item.kind.map(|k| k.as_str());
         let rows = self.rows_of(item)?;
         let modified = more.modified_at.unwrap_or(created_at).max(created_at);
         let touched = more.touched_at.unwrap_or(modified);
         let point = Point::open(&self.db, "carry")?;
-        self.db.execute(
-            "INSERT INTO items (uuid, kind, preview_text, created_at, modified_at, updated_at,
-                                content_hash, search_text, app_source, search_app,
-                                label, search_label, card_color, pinned, paste_count,
-                                broken_since, last_used_at, came_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?16, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?17,
-                     ?18)",
-            params![
+        self.db
+            .prepare_cached(
+                "INSERT INTO items (uuid, kind, preview_text, created_at, modified_at, updated_at,
+                                    content_hash, search_text, app_source, search_app,
+                                    label, search_label, card_color, pinned, paste_count,
+                                    broken_since, last_used_at, came_at, group_key, ocr_text,
+                                    search_ocr)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?16, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                         ?17, ?18, ?19, ?20, ?21)",
+            )?
+            .execute(params![
                 uuid,
                 kind,
                 head_of(preview),
@@ -712,9 +752,11 @@ impl Store {
                 more.broken,
                 touched,
                 more.used_at,
-                more.came_at
-            ],
-        )?;
+                more.came_at,
+                more.group,
+                more.ocr,
+                more.ocr.map(fold).unwrap_or_default()
+            ])?;
         let id = self.db.last_insert_rowid();
         self.write_rows(id, &rows)?;
         for (key, value) in more.meta {
@@ -761,12 +803,12 @@ impl Store {
     }
 
     fn write_rows(&self, id: i64, rows: &[FormatRow]) -> Result<()> {
+        let mut stmt = self.db.prepare_cached(
+            "INSERT INTO item_formats (item_id, format, size_bytes, inline_data, digest)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
         for row in rows {
-            self.db.execute(
-                "INSERT INTO item_formats (item_id, format, size_bytes, inline_data, digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, row.id, row.size, row.inline, row.blob],
-            )?;
+            stmt.execute(params![id, row.id, row.size, row.inline, row.blob])?;
         }
         Ok(())
     }
@@ -789,6 +831,7 @@ impl Store {
         }
         let rows = self.rows_of(&edited)?;
         let transaction = self.db.unchecked_transaction()?;
+        let old_thumb = self.thumb_path(id)?;
         let changed = self.db.execute(
             "UPDATE items
              SET kind = ?2, preview_text = ?3, search_text = ?4, search_ocr = '',
@@ -808,7 +851,7 @@ impl Store {
             return Err(Error::NoSuchItem { id });
         }
         let previous = Gone {
-            thumbs: Vec::new(),
+            thumbs: old_thumb.into_iter().collect(),
             digests: self.blobs_of(id)?,
         };
         self.db
@@ -822,21 +865,6 @@ impl Store {
         self.forget(&previous)?;
         self.checkpoint_briefly()?;
         Ok(())
-    }
-
-    pub fn find_by_hash(&self, item: &Item) -> Result<Option<i64>> {
-        if !item.is_comparable() {
-            return Ok(None);
-        }
-        let hash = item.fingerprint() as i64;
-        Ok(self
-            .db
-            .query_row(
-                "SELECT id FROM items WHERE content_hash = ?1 AND deleted_at IS NULL LIMIT 1",
-                [hash],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     pub fn item(&self, id: i64) -> Result<Option<Item>> {
@@ -918,6 +946,7 @@ impl Store {
         let mut gone = Gone::default();
         let transaction = self.db.unchecked_transaction()?;
         for id in &doomed {
+            gone.thumbs.extend(self.thumb_path(*id)?);
             gone.and(self.release(*id)?);
             self.db.execute("DELETE FROM items WHERE id = ?1", [id])?;
         }
@@ -958,31 +987,29 @@ impl Store {
     }
 
     pub fn count(&self) -> Result<i64> {
-        Ok(self.db.query_row(
-            "SELECT (SELECT COUNT(*) FROM items)
-                  - (SELECT COUNT(*) FROM items WHERE deleted_at IS NOT NULL)",
-            [],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT (SELECT COUNT(*) FROM items)
+                      - (SELECT COUNT(*) FROM items WHERE deleted_at IS NOT NULL)",
+            )?
+            .query_row([], |row| row.get(0))?)
     }
 
     pub fn count_matching(&self, filter: &Filter) -> Result<i64> {
-        let Some(terms) = terms_for(&self.db, filter)? else {
+        let Some(terms) = terms_for(&self.db, &self.vocab, filter)? else {
             return Ok(0);
         };
         let Some(clauses) = Clauses::of(filter, &terms, true, true) else {
             return Ok(0);
         };
         let sql = format!("SELECT COUNT(*) {}", clauses.source());
-        Ok(self
-            .db
-            .query_row(&sql, params_from_iter(clauses.bound.iter()), |row| {
-                row.get(0)
-            })?)
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        Ok(stmt.query_row(params_from_iter(clauses.bound.iter()), |row| row.get(0))?)
     }
 
     pub fn matches(&self, filter: &Filter, id: i64) -> Result<bool> {
-        let Some(terms) = terms_for(&self.db, filter)? else {
+        let Some(terms) = terms_for(&self.db, &self.vocab, filter)? else {
             return Ok(false);
         };
         let Some(mut clauses) = Clauses::of(filter, &terms, true, true) else {
@@ -991,22 +1018,51 @@ impl Store {
         clauses.conditions.push("items.id = ?".into());
         clauses.bound.push(Box::new(id));
         let sql = format!("SELECT EXISTS (SELECT 1 {})", clauses.source());
-        Ok(self
-            .db
-            .query_row(&sql, params_from_iter(clauses.bound.iter()), |row| {
-                row.get(0)
-            })?)
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        Ok(stmt.query_row(params_from_iter(clauses.bound.iter()), |row| row.get(0))?)
     }
 
     pub fn list(&self, filter: &Filter, limit: usize, after: Option<Cursor>) -> Result<Page> {
-        let Some(terms) = terms_for(&self.db, filter)? else {
+        let typed = filter.query.as_deref().map(terms_of).unwrap_or_default();
+        let needs_typo = typed
+            .iter()
+            .any(|term| cp_core::typo::tolerance(&term.text) > 0);
+        if !needs_typo {
+            return self.list_with_terms(filter, &typed, limit, after);
+        }
+        if limit > 0 {
+            let page = self.list_with_terms(filter, &typed, limit, after.clone())?;
+            if !page.rows.is_empty() {
+                return Ok(page);
+            }
+            if (after.is_some() || !filter.kinds.is_empty())
+                && has_exact_match(&self.db, filter, &typed)?
+            {
+                return Ok(page);
+            }
+            let Some(fuzzy) = guessed(&self.db, &self.vocab, typed)? else {
+                return Ok(Page::default());
+            };
+            return self.list_with_terms(filter, &fuzzy, limit, after);
+        }
+        let Some(terms) = terms_for(&self.db, &self.vocab, filter)? else {
             return Ok(Page::default());
         };
-        let Some(mut clauses) = Clauses::of(filter, &terms, true, true) else {
+        self.list_with_terms(filter, &terms, limit, after)
+    }
+
+    fn list_with_terms(
+        &self,
+        filter: &Filter,
+        terms: &[Term],
+        limit: usize,
+        after: Option<Cursor>,
+    ) -> Result<Page> {
+        let Some(mut clauses) = Clauses::of(filter, terms, true, true) else {
             return Ok(Page::default());
         };
         let key = filter.order.key();
-        let rank = rank_of(filter, &terms);
+        let rank = rank_of(filter, terms);
         let resumed = after.is_some();
         if let Some(cursor) = after {
             if cursor.order != filter.order {
@@ -1035,10 +1091,16 @@ impl Store {
         let fetch = i64::try_from(limit).map_or(i64::MAX, |limit| limit.saturating_add(1));
         clauses.bound.push(Box::new(fetch));
 
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let ranked = rank.is_some();
         let rows = stmt.query_map(params_from_iter(clauses.bound.iter()), |row| {
             let ocr: String = row.get(13)?;
             let whole: String = row.get(15)?;
+            let preview: String = if ranked {
+                preview_chars(&whole)
+            } else {
+                row.get(4)?
+            };
             let mut listed = Listed {
                 id: row.get(0)?,
                 modified_at: row.get(1)?,
@@ -1046,7 +1108,7 @@ impl Store {
                 kind: row
                     .get::<_, Option<String>>(3)?
                     .and_then(|name| Kind::from_name(&name)),
-                preview: row.get(4)?,
+                preview,
                 app: row.get(5)?,
                 label: row.get(6)?,
                 color: row.get(7)?,
@@ -1058,7 +1120,7 @@ impl Store {
                 group: row.get(16)?,
                 snippet: None,
             };
-            listed.snippet = snippet_of(&listed, &whole, &ocr, &terms);
+            listed.snippet = snippet_of(&listed, &whole, &ocr, terms);
             let key = match filter.order {
                 Order::ByGroup => row.get::<_, String>(14)?,
                 Order::Recent | Order::MostPasted | Order::LastUsed => {
@@ -1086,7 +1148,7 @@ impl Store {
     }
 
     pub fn facets(&self, filter: &Filter) -> Result<Vec<Facet>> {
-        let Some(terms) = terms_for(&self.db, filter)? else {
+        let Some(terms) = terms_for(&self.db, &self.vocab, filter)? else {
             return Ok(Vec::new());
         };
         let Some(mut clauses) = Clauses::of(filter, &terms, false, true) else {
@@ -1098,7 +1160,7 @@ impl Store {
              ORDER BY COUNT(*) DESC, items.kind",
             clauses.source()
         );
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(clauses.bound.iter()), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -1113,7 +1175,7 @@ impl Store {
     }
 
     pub fn distinct_apps(&self, filter: &Filter) -> Result<Vec<AppCount>> {
-        let Some(terms) = terms_for(&self.db, filter)? else {
+        let Some(terms) = terms_for(&self.db, &self.vocab, filter)? else {
             return Ok(Vec::new());
         };
         let Some(mut clauses) = Clauses::of(filter, &terms, true, false) else {
@@ -1127,7 +1189,7 @@ impl Store {
              ORDER BY COUNT(*) DESC, MIN(items.app_source)",
             clauses.source()
         );
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(clauses.bound.iter()), |row| {
             Ok(AppCount {
                 app: row.get(0)?,
@@ -1206,6 +1268,8 @@ pub struct More<'a> {
     pub used_at: Option<i64>,
     pub app: Option<&'a str>,
     pub label: Option<&'a str>,
+    pub group: &'a str,
+    pub ocr: Option<&'a str>,
     pub color: i64,
     pub pinned: bool,
     pub pastes: i64,
@@ -1255,55 +1319,6 @@ pub struct Usage {
 }
 
 pub const PREVIEW_CHARS: usize = 2_000;
-
-fn bound_key(order: Order, key: &str) -> Box<dyn ToSql> {
-    match order {
-        Order::ByGroup => Box::new(key.to_owned()),
-        Order::Recent | Order::MostPasted | Order::LastUsed => {
-            Box::new(key.parse::<i64>().unwrap_or(i64::MIN))
-        }
-    }
-}
-
-fn page_columns() -> String {
-    format!(
-        "items.id, items.modified_at, items.created_at, items.kind,
-         SUBSTR(items.preview_text, 1, {PREVIEW_CHARS}), items.app_source, items.label,
-         items.card_color, items.thumb_path, items.paste_count, items.last_used_at,
-         items.broken_since, items.pinned"
-    )
-}
-
-fn page_sql(clauses: &Clauses, key: &str) -> String {
-    format!(
-        "SELECT {}, '', page.key, '', items.group_key, 0
-         FROM (SELECT items.id AS id, {key} AS key {}
-               ORDER BY {key} DESC, items.id DESC LIMIT ?) AS page
-         JOIN items ON items.id = page.id
-         ORDER BY page.key DESC, page.id DESC",
-        page_columns(),
-        clauses.source()
-    )
-}
-
-fn ranked_sql(clauses: &Clauses, key: &str, rank: &str, resumed: bool) -> String {
-    let past = if resumed {
-        "WHERE rank > ? OR (rank = ? AND (key < ? OR (key = ? AND id < ?)))"
-    } else {
-        ""
-    };
-    format!(
-        "WITH found AS MATERIALIZED (SELECT items.id AS id, {key} AS key, {rank} AS rank {})
-         SELECT {}, COALESCE(items.ocr_text, items.search_ocr), page.key,
-                items.preview_text, items.group_key, page.rank
-         FROM (SELECT id, key, rank FROM found {past}
-               ORDER BY rank, key DESC, id DESC LIMIT ?) AS page
-         JOIN items ON items.id = page.id
-         ORDER BY page.rank, page.key DESC, page.id DESC",
-        clauses.source(),
-        page_columns()
-    )
-}
 
 fn snippet_of(listed: &Listed, whole: &str, ocr: &str, terms: &[Term]) -> Option<Snippet> {
     if terms.is_empty() {
@@ -1428,6 +1443,9 @@ fn search(store: &Store, query: &str) -> Vec<String> {
 #[path = "store_housekeeping.rs"]
 mod upkeep;
 
+#[path = "store_capture.rs"]
+mod capture;
+
 #[path = "store_text.rs"]
 mod text;
 
@@ -1436,7 +1454,7 @@ pub use upkeep::{A_DAY, Policy, Swept};
 #[path = "store_glance.rs"]
 mod glance;
 
-pub use glance::Glance;
+pub use glance::{Glance, Summary};
 
 #[cfg(test)]
 #[path = "store_test.rs"]

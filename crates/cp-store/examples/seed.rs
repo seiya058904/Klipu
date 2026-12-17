@@ -72,78 +72,88 @@ fn main() {
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut images = 0;
     let mut files = 0;
-    for at in 0..count {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let roll = (seed >> 33) % 100;
-        let created = now - (at as i64) * (DAY / 400);
-        let uuid = format!("seed-{at:06}");
-        let id = if roll < 70 {
-            let text = text_at(at, seed);
-            let item = text_item(&text);
-            store
-                .insert_item(&uuid, &item, &text, created)
-                .expect("text")
-        } else if roll < 90 {
-            images += 1;
-            let png = thumbnail_png(at, seed);
-            let path = root.join("thumbs").join(format!("{at:06}.png"));
-            std::fs::write(&path, &png).expect("a thumbnail");
-            let item = Item {
-                kind: Some(Kind::Image),
-                formats: vec![Format {
-                    id: SYNTHETIC_IMAGE.into(),
-                    payload: Payload::stored(png),
-                }],
-            };
-            let id = store.insert_item(&uuid, &item, "", created).expect("image");
-            store
-                .set_thumb(id, Some(&path.to_string_lossy()), created)
-                .expect("thumb");
-            store
-                .set_ocr_text(
-                    id,
-                    &format!("Order AB-{} delivery {}", 4000 + at % 900, at % 28 + 1),
-                    created,
-                )
-                .expect("ocr");
-            id
-        } else {
-            files += 1;
-            let directory = at.is_multiple_of(9);
-            let path = if directory {
-                folder_path_at(at, seed)
-            } else {
-                file_path_at(at, seed)
-            };
-            let item = Item {
-                kind: Some(kind::classify_file(&path, directory)),
-                formats: vec![Format {
-                    id: "public.file-url".into(),
-                    payload: Payload::stored(format!("file://{path}").into_bytes()),
-                }],
-            };
-            store
-                .insert_item(&uuid, &item, &path, created)
-                .expect("a file")
-        };
-        store
-            .set_source(id, APPS[(seed >> 40) as usize % APPS.len()], created)
-            .expect("sourced");
-        if at.is_multiple_of(97) {
-            store.set_pinned(id, true, created).expect("pinned");
-        }
-        if at.is_multiple_of(53) {
-            store.mark_broken(id, created).expect("broken");
-        }
-        for _ in 0..((seed >> 50) % 4) {
-            store.record_paste(id, created + 60_000).expect("pasted");
-        }
-        if at % 5_000 == 0 && at > 0 {
-            println!("  {at} items in {:.1?}", started.elapsed());
-        }
-    }
+    store
+        .all_or_nothing(|| {
+            for at in 0..count {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let roll = (seed >> 33) % 100;
+                let created = now - (at as i64) * (DAY / 400);
+                let uuid = format!("seed-{at:06}");
+                let more = cp_store::More {
+                    app: Some(APPS[(seed >> 40) as usize % APPS.len()]),
+                    pinned: at.is_multiple_of(97),
+                    broken: at.is_multiple_of(53).then_some(created),
+                    ..Default::default()
+                };
+                let id = if roll < 70 {
+                    let text = text_at(at, seed);
+                    let item = text_item(&text);
+                    store
+                        .insert_full(&uuid, &item, &text, created, &more)
+                        .expect("text")
+                } else if roll < 90 {
+                    images += 1;
+                    let png = thumbnail_png(at, seed);
+                    let path = root.join("thumbs").join(format!("{at:06}.png"));
+                    std::fs::write(&path, &png).expect("a thumbnail");
+                    let item = Item {
+                        kind: Some(Kind::Image),
+                        formats: vec![Format {
+                            id: SYNTHETIC_IMAGE.into(),
+                            payload: Payload::stored(png),
+                        }],
+                    };
+                    let id = store
+                        .insert_full(
+                            &uuid,
+                            &item,
+                            "",
+                            created,
+                            &cp_store::More {
+                                ocr: Some(&format!(
+                                    "Order AB-{} delivery {}",
+                                    4000 + at % 900,
+                                    at % 28 + 1
+                                )),
+                                ..more
+                            },
+                        )
+                        .expect("image");
+                    store
+                        .set_thumb(id, Some(&path.to_string_lossy()), created)
+                        .expect("thumb");
+                    id
+                } else {
+                    files += 1;
+                    let directory = at.is_multiple_of(9);
+                    let path = if directory {
+                        folder_path_at(at, seed)
+                    } else {
+                        file_path_at(at, seed)
+                    };
+                    let item = Item {
+                        kind: Some(kind::classify_file(&path, directory)),
+                        formats: vec![Format {
+                            id: "public.file-url".into(),
+                            payload: Payload::stored(format!("file://{path}").into_bytes()),
+                        }],
+                    };
+                    store
+                        .insert_full(&uuid, &item, &path, created, &more)
+                        .expect("a file")
+                };
+                for _ in 0..((seed >> 50) % 4) {
+                    store.record_paste(id, created + 60_000).expect("pasted");
+                }
+                if at % 5_000 == 0 && at > 0 {
+                    println!("  {at} items in {:.1?}", started.elapsed());
+                }
+            }
+            Ok(())
+        })
+        .expect("seed history");
     store.checkpoint().expect("checkpoint");
     let db_size = std::fs::metadata(root.join("history.db"))
         .map(|m| m.len())

@@ -36,3 +36,69 @@ fn pinned_leaves_out_what_was_deleted() {
     store.mark_deleted(gone, 4).expect("deleted");
     assert_eq!(store.glance(0).expect("glance").pinned, 1);
 }
+
+#[test]
+fn summary_matches_facets_pinned_and_shown_counts() {
+    let store = Store::in_memory().expect("store");
+    let a = store.insert_text("u1", "invoice alpha", 1).expect("a");
+    let b = store
+        .insert_text("u2", "https://example.test/invoice", 2)
+        .expect("b");
+    let c = store.insert_text("u3", "fn invoice() {}", 3).expect("c");
+    store
+        .insert_item(
+            "u4",
+            &cp_core::item::Item {
+                kind: None,
+                formats: vec![],
+            },
+            "invoice kindless",
+            4,
+        )
+        .expect("d");
+    store.set_pinned(a, true, 5).expect("pin a");
+    store.set_pinned(b, true, 5).expect("pin b");
+    let _ = c;
+
+    for query in [None, Some("invoice".to_owned()), Some("invoicx".to_owned())] {
+        for kinds in [vec![], vec![Kind::Text, Kind::Code], vec![Kind::Link]] {
+            for pinned_only in [false, true] {
+                let base = Filter {
+                    query: query.clone(),
+                    ..Default::default()
+                };
+                let full = Filter {
+                    query: query.clone(),
+                    kinds: kinds.clone(),
+                    pinned_only,
+                    ..Default::default()
+                };
+                let got = store.summary(&base, &full).expect("summary");
+                let expected_facets = store.facets(&base).expect("facets");
+                let expected_pinned = store
+                    .count_matching(&Filter {
+                        pinned_only: true,
+                        ..base.clone()
+                    })
+                    .expect("pinned");
+                let expected_shown = store.count_matching(&full).expect("shown");
+                assert_eq!(got.facets, expected_facets);
+                assert_eq!(got.pinned, expected_pinned);
+                assert_eq!(got.shown, expected_shown);
+            }
+        }
+    }
+}
+
+#[test]
+fn pinned_count_uses_its_own_typo_fallback() {
+    let store = Store::in_memory().unwrap();
+    let id = store.insert_text("one", "invoice", 1).unwrap();
+    store.set_pinned(id, true, 2).unwrap();
+    store.insert_text("two", "invoicx", 3).unwrap();
+    let filter = Filter {
+        query: Some("invoicx".into()),
+        ..Default::default()
+    };
+    assert_eq!(store.summary(&filter, &filter).unwrap().pinned, 1);
+}

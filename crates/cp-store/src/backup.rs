@@ -76,45 +76,51 @@ fn written_at(store: &Store, to: &Path, at: i64) -> Result<Made> {
 
     let copy = Connection::open(to)?;
     copy.execute_batch(
-        "CREATE TABLE backup_blobs (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+        "PRAGMA synchronous = OFF;
+         PRAGMA journal_mode = MEMORY;
+         CREATE TABLE backup_blobs (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
          CREATE TABLE backup_note (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
 
     let blobs = store.blobs();
     let mut kept = 0;
     let mut missing = 0;
-    if let Some(blobs) = blobs {
-        let digests = wanted(&copy)?;
-        let mut insert =
-            copy.prepare("INSERT OR IGNORE INTO backup_blobs (digest, bytes) VALUES (?1, ?2)")?;
-        for digest in digests {
-            let Some(bytes) = blobs.get(&digest)? else {
-                missing += 1;
-                continue;
-            };
-            insert.execute(rusqlite::params![digest, bytes])?;
-            kept += 1;
+    let items: i64;
+    {
+        let tx = copy.unchecked_transaction()?;
+        if let Some(blobs) = blobs {
+            let digests = wanted(&tx)?;
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO backup_blobs (digest, bytes) VALUES (?1, ?2)")?;
+            for digest in digests {
+                let Some(bytes) = blobs.get(&digest)? else {
+                    missing += 1;
+                    continue;
+                };
+                insert.execute(rusqlite::params![digest, bytes])?;
+                kept += 1;
+            }
         }
-    }
-
-    let items: i64 = copy.query_row(
-        "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    for (key, value) in [
-        ("format", FORMAT.to_string()),
-        ("schema", crate::SCHEMA_VERSION.to_string()),
-        ("written_at", at.to_string()),
-        ("items", items.to_string()),
-        ("platform", WHERE_IT_WAS_MADE.to_owned()),
-    ] {
-        copy.execute(
-            "INSERT OR REPLACE INTO backup_note (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key, value],
+        items = tx.query_row(
+            "SELECT COUNT(*) FROM items WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
         )?;
+        let mut note_stmt =
+            tx.prepare("INSERT OR REPLACE INTO backup_note (key, value) VALUES (?1, ?2)")?;
+        for (key, value) in [
+            ("format", FORMAT.to_string()),
+            ("schema", crate::SCHEMA_VERSION.to_string()),
+            ("written_at", at.to_string()),
+            ("items", items.to_string()),
+            ("platform", WHERE_IT_WAS_MADE.to_owned()),
+        ] {
+            note_stmt.execute(rusqlite::params![key, value])?;
+        }
+        drop(note_stmt);
+        tx.commit()?;
     }
-    copy.execute_batch("PRAGMA journal_mode = DELETE; VACUUM;")?;
+    copy.execute_batch("PRAGMA synchronous = FULL; PRAGMA journal_mode = DELETE; VACUUM;")?;
     drop(copy);
     for side in [sidecar(to, "-wal"), sidecar(to, "-shm")] {
         remove(&side)?;
@@ -266,26 +272,28 @@ impl Prepared {
             blobs: self.opened.blobs,
             from_elsewhere: self.is_from_elsewhere(),
         };
-        self.each(&mut |row| {
-            match carry(&self.source, into, row, at) {
-                Ok(Carried::Added { partial }) => {
-                    brought.added += 1;
-                    brought.partial += i64::from(partial);
+        into.all_or_nothing(|| {
+            self.each(&mut |row| {
+                match carry(&self.source, into, row, at) {
+                    Ok(Carried::Added { partial }) => {
+                        brought.added += 1;
+                        brought.partial += i64::from(partial);
+                    }
+                    Ok(Carried::Already { repaired }) => {
+                        brought.already += 1;
+                        brought.repaired += i64::from(repaired);
+                    }
+                    Ok(Carried::Unreadable) => brought.refused += 1,
+                    Err(why) => {
+                        say(&format!(
+                            "what was copied on {} could not be brought over: {why}",
+                            row.created_at
+                        ));
+                        brought.refused += 1;
+                    }
                 }
-                Ok(Carried::Already { repaired }) => {
-                    brought.already += 1;
-                    brought.repaired += i64::from(repaired);
-                }
-                Ok(Carried::Unreadable) => brought.refused += 1,
-                Err(why) => {
-                    say(&format!(
-                        "what was copied on {} could not be brought over: {why}",
-                        row.created_at
-                    ));
-                    brought.refused += 1;
-                }
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
         Ok(brought)
     }
@@ -366,6 +374,7 @@ fn carry(source: &Store, into: &Store, row: &crate::Listed, at: i64) -> Result<C
         return Ok(Carried::Already { repaired });
     }
     let meta = source.all_meta(row.id)?;
+    let ocr = source.ocr_text(row.id)?;
     let nothing: &[&str] = &[];
     let more = crate::More {
         came_at: None,
@@ -374,26 +383,24 @@ fn carry(source: &Store, into: &Store, row: &crate::Listed, at: i64) -> Result<C
         used_at: row.last_used_at,
         app: row.app.as_deref(),
         label: row.label.as_deref(),
+        group: &row.group,
+        ocr: ocr.as_deref(),
         color: row.color,
         pinned: row.pinned,
         pastes: row.paste_count,
         broken: row.broken_since,
         meta: &meta,
-        jobs: row.kind.map_or(nothing, |kind| jobs_for(kind)),
+        jobs: row
+            .kind
+            .map_or(nothing, |kind| jobs_for(kind, ocr.is_some())),
     };
-    let id = into.insert_full(
+    into.insert_full(
         &free_name(source, into, row.id, at),
         &item,
         &preview,
         row.created_at,
         &more,
     )?;
-    if !row.group.is_empty() {
-        into.set_group(id, &row.group)?;
-    }
-    if let Some(text) = source.ocr_text(row.id)? {
-        into.set_ocr_text(id, &text, at)?;
-    }
     Ok(Carried::Added { partial })
 }
 
@@ -570,8 +577,9 @@ fn weighed(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |it| it.len())
 }
 
-fn jobs_for(kind: cp_core::kind::Kind) -> &'static [&'static str] {
+fn jobs_for(kind: cp_core::kind::Kind, has_ocr: bool) -> &'static [&'static str] {
     match kind {
+        cp_core::kind::Kind::Image if has_ocr => &["thumb"],
         cp_core::kind::Kind::Image => &["thumb", "ocr"],
         cp_core::kind::Kind::File | cp_core::kind::Kind::Folder
             if cp_core::thumbnail::THUMBNAILS_FILES =>

@@ -51,10 +51,9 @@ impl Store {
     }
 
     pub fn set_group(&self, id: i64, key: &str) -> Result<()> {
-        self.raw().execute(
-            "UPDATE items SET group_key = ?2 WHERE id = ?1",
-            params![id, key],
-        )?;
+        self.raw()
+            .prepare_cached("UPDATE items SET group_key = ?2 WHERE id = ?1")?
+            .execute(params![id, key])?;
         Ok(())
     }
 
@@ -105,22 +104,20 @@ impl Store {
     }
 
     pub fn set_meta(&self, id: i64, key: &str, value: &str) -> Result<()> {
-        self.raw().execute(
-            "INSERT INTO item_meta (item_id, key, value) VALUES (?1, ?2, ?3)
-             ON CONFLICT(item_id, key) DO UPDATE SET value = excluded.value",
-            params![id, key, value],
-        )?;
+        self.raw()
+            .prepare_cached(
+                "INSERT INTO item_meta (item_id, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(item_id, key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![id, key, value])?;
         Ok(())
     }
 
     pub fn meta(&self, id: i64, key: &str) -> Result<Option<String>> {
         Ok(self
             .raw()
-            .query_row(
-                "SELECT value FROM item_meta WHERE item_id = ?1 AND key = ?2",
-                params![id, key],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM item_meta WHERE item_id = ?1 AND key = ?2")?
+            .query_row(params![id, key], |row| row.get(0))
             .optional()?)
     }
 
@@ -167,15 +164,14 @@ impl Store {
     }
 
     pub fn enqueue(&self, id: i64, job: &str) -> Result<()> {
-        self.raw().execute(
-            "INSERT OR IGNORE INTO pending_work (item_id, job) VALUES (?1, ?2)",
-            params![id, job],
-        )?;
+        self.raw()
+            .prepare_cached("INSERT OR IGNORE INTO pending_work (item_id, job) VALUES (?1, ?2)")?
+            .execute(params![id, job])?;
         Ok(())
     }
 
     pub fn take_pending(&self, job: &str, now: i64, limit: usize) -> Result<Vec<i64>> {
-        let mut stmt = self.raw().prepare(
+        let mut stmt = self.raw().prepare_cached(
             "SELECT w.item_id
              FROM pending_work w
              JOIN items i ON i.id = w.item_id
@@ -188,10 +184,9 @@ impl Store {
     }
 
     pub fn work_done(&self, id: i64, job: &str) -> Result<()> {
-        self.raw().execute(
-            "DELETE FROM pending_work WHERE item_id = ?1 AND job = ?2",
-            params![id, job],
-        )?;
+        self.raw()
+            .prepare_cached("DELETE FROM pending_work WHERE item_id = ?1 AND job = ?2")?
+            .execute(params![id, job])?;
         Ok(())
     }
 

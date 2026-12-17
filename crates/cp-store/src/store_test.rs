@@ -1877,3 +1877,59 @@ fn naming_something_that_is_no_longer_there_says_it_did_not_land() {
          in silence"
     );
 }
+
+#[test]
+fn store_open_sets_default_busy_timeout() {
+    let (_dir, store) = on_disk();
+    let timeout: i64 = store
+        .raw()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .expect("pragma");
+    assert!(timeout >= 5_000, "busy_timeout was {timeout}");
+}
+
+#[test]
+fn update_text_and_purge_broken_remove_thumbnails_on_disk() {
+    let (dir, store) = on_disk();
+    let thumb_a = dir.path().join("thumb-a.png");
+    let thumb_b = dir.path().join("thumb-b.png");
+    std::fs::write(&thumb_a, b"png-a").expect("thumb a");
+    std::fs::write(&thumb_b, b"png-b").expect("thumb b");
+    let a = store.insert_text("a", "alpha", 1).expect("a");
+    let b = store.insert_text("b", "beta", 2).expect("b");
+    store
+        .set_thumb(a, Some(&thumb_a.to_string_lossy()), 3)
+        .expect("set thumb a");
+    store
+        .set_thumb(b, Some(&thumb_b.to_string_lossy()), 3)
+        .expect("set thumb b");
+    store.update_text(a, "alpha edited", 4).expect("updated");
+    assert!(!thumb_a.exists(), "update_text leaked old thumbnail");
+    store.mark_broken(b, 5).expect("broken");
+    assert_eq!(store.purge_broken_before(10).expect("purged"), 1);
+    assert!(!thumb_b.exists(), "purge_broken_before leaked thumbnail");
+}
+
+#[test]
+fn vocab_cache_refreshes_after_local_and_external_inserts() {
+    let (dir, first) = on_disk();
+    first.insert_text("u1", "cormanilo", 1).expect("insert");
+    let miss = Filter {
+        query: Some("xyzzypqrs".into()),
+        ..Default::default()
+    };
+    assert!(first.list(&miss, 10, None).expect("list").rows.is_empty());
+    let second = Store::open(&dir.path().join("history.db")).expect("second");
+    second.insert_text("u2", "xyzzypqrt", 2).expect("external");
+    let found = first.list(&miss, 10, None).expect("list after external");
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(found.rows[0].preview, "xyzzypqrt");
+    first.insert_text("u3", "quuxbarbz", 3).expect("local");
+    let local_typo = Filter {
+        query: Some("quuxbarby".into()),
+        ..Default::default()
+    };
+    let found_local = first.list(&local_typo, 10, None).expect("list after local");
+    assert_eq!(found_local.rows.len(), 1);
+    assert_eq!(found_local.rows[0].preview, "quuxbarbz");
+}

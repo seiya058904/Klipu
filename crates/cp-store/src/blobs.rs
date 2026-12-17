@@ -53,9 +53,22 @@ impl Blobs {
             std::process::id(),
             WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&temporary, bytes).map_err(Error::Io)?;
-        crate::store::restrict(&temporary, 0o600)?;
-        std::fs::rename(&temporary, &path).map_err(Error::Io)?;
+        if let Err(why) = std::fs::write(&temporary, bytes) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(Error::Io(why));
+        }
+        if let Err(why) = crate::store::restrict(&temporary, 0o600) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(why);
+        }
+        if let Err(why) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+                return Ok(digest);
+            }
+            return Err(Error::Io(why));
+        }
         Ok(digest)
     }
 
@@ -117,7 +130,9 @@ impl Blobs {
 }
 
 pub(crate) fn is_fresh(path: &Path) -> bool {
-    let settled = std::time::SystemTime::now() - Blobs::GRACE;
+    let Some(settled) = std::time::SystemTime::now().checked_sub(Blobs::GRACE) else {
+        return true;
+    };
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .is_ok_and(|modified| modified >= settled)
@@ -145,10 +160,11 @@ pub fn remove_at(path: &Path) -> Result<()> {
     if !metadata.is_file() {
         return Ok(());
     }
-    let mut file = std::fs::File::options()
-        .write(true)
-        .open(path)
-        .map_err(Error::Io)?;
+    let mut file = match std::fs::File::options().write(true).open(path) {
+        Ok(file) => file,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(why) => return Err(Error::Io(why)),
+    };
     let zeros = [0u8; AT_A_TIME];
     let mut left = metadata.len();
     while left > 0 {
@@ -158,8 +174,11 @@ pub fn remove_at(path: &Path) -> Result<()> {
     }
     file.sync_all().map_err(Error::Io)?;
     drop(file);
-    std::fs::remove_file(path).map_err(Error::Io)?;
-    Ok(())
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(why) => Err(Error::Io(why)),
+    }
 }
 
 pub(crate) fn files_under(root: &Path) -> Vec<PathBuf> {
