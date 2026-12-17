@@ -79,12 +79,18 @@ export function useKept() {
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pending = useRef(0);
 
+  const labeled = useRef<Kept["locale"] | undefined>(undefined);
   const land = useCallback((one: Kept) => {
     held.current = one;
     setKept(one);
     wear(one.theme);
     adopt(one.locale);
-    invoke("relabel", { locale: one.locale }).catch(() => {});
+    if (labeled.current !== one.locale) {
+      labeled.current = one.locale;
+      invoke("relabel", { locale: one.locale }).catch(() => {
+        if (labeled.current === one.locale) labeled.current = undefined;
+      });
+    }
   }, []);
 
   const look = useCallback(() => {

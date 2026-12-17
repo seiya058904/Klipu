@@ -197,7 +197,7 @@ function Preview({ kept, choices }: { kept: Kept; choices: Choices | null }) {
         <div className="mock-card lit">
           <div className="mock-head">
             <b className="text">{t("previewKind")}</b>
-            <span>· 记事本</span>
+            <span>· {t("previewApp")}</span>
           </div>
           <p>{t("previewText")}</p>
         </div>

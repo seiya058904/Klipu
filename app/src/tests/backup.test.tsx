@@ -2,7 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Backup from "../ui/Backup";
+import Backup, { named } from "../ui/Backup";
+
+it("names exports by local calendar day", () => {
+  for (const hour of [0, 23]) {
+    expect(named(new Date(2026, 0, 2, hour, 59))).toBe("Klipu-2026-01-02.klipubak");
+  }
+});
 
 const preview = {
   token: "reviewed-snapshot",

@@ -26,8 +26,9 @@ type Loaded = { kind: "review"; review: Review } | { kind: "done"; result: Broug
 const EXTENSION = "klipubak";
 const ALSO_READS = "cpbackup";
 
-function named() {
-  const day = new Date().toISOString().slice(0, 10);
+export function named(now = new Date()) {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   return `Klipu-${day}.${EXTENSION}`;
 }
 
@@ -56,17 +57,18 @@ export default function Backup() {
       filters: [{ name: "Klipu", extensions: [EXTENSION] }],
     }).catch(() => null);
     if (!where) {
-      setBusy(null);
+      if (alive.current) setBusy(null);
       return;
     }
     try {
       const kept = await invoke<Saved>("save_backup", { path: where, at: Date.now() });
+      if (!alive.current) return;
       const lost = kept.missing > 0 ? ` · ${fill("outMissing", items(kept.missing))}` : "";
       setSaid(`${fill("outDone", items(kept.items))}${lost}`);
     } catch (why) {
-      setSaid(wentWrong("failedOut", why));
+      if (alive.current) setSaid(wentWrong("failedOut", why));
     } finally {
-      setBusy(null);
+      if (alive.current) setBusy(null);
     }
   };
 

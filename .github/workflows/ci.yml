@@ -71,7 +71,7 @@ jobs:
           if echo "$CHANGED" | grep -qE '^(crates/|app/src-tauri/|Cargo\.(toml|lock)|rust-toolchain\.toml|rustfmt\.toml|scripts/sidecar\.py|fixtures/|\.github/workflows/ci\.yml)'; then
             rust=true
           fi
-          if echo "$CHANGED" | grep -qE '^(crates/|app/src/|scripts/|Cargo\.(toml|lock)|\.github/workflows/ci\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(crates/|app/src/|app/src-tauri/|scripts/|Cargo\.(toml|lock)|\.github/oversized\.txt|\.github/workflows/ci\.yml)'; then
             rules=true
           fi
 

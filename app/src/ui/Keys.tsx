@@ -127,6 +127,7 @@ function Shortcut({
           setRefused(null);
           setAsking(!asking);
         }}
+        onBlur={() => setAsking(false)}
         onKeyDown={(press) => {
           if (!asking) {
             return;

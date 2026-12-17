@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import type { Kept } from "../core";
 import { adopt } from "../locales";
-import { accentSaid, previewStyle } from "../ui/Appearance";
+import Appearance, { accentSaid, previewStyle } from "../ui/Appearance";
 
 async function opened() {
   const who = userEvent.setup();
@@ -26,6 +26,17 @@ const KEPT: Kept = {
   "keeps-days": 30,
   "images-quota-mb": 0,
 };
+
+it("localizes the preview application name", () => {
+  adopt("en");
+  try {
+    render(<Appearance kept={{ ...KEPT, locale: "en" }} change={vi.fn()} />);
+    expect(screen.getByText(/Notepad/)).toBeInTheDocument();
+    expect(screen.queryByText(/记事本/)).toBeNull();
+  } finally {
+    adopt("zh");
+  }
+});
 
 const CHOICES = {
   text: { id: "", label: "SF Pro", css: "-apple-system" },
