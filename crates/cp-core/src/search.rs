@@ -1,6 +1,9 @@
 use unicode_normalization::UnicodeNormalization;
 
 pub fn fold(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(input.len());
     fold_each(input, |c, _| out.push(c));
     out
@@ -99,12 +102,159 @@ fn phrases_of(folded: &str) -> Vec<String> {
     phrases
 }
 
+pub struct Matcher {
+    terms: Vec<PreparedTerm>,
+}
+
+struct PreparedTerm {
+    variants: Vec<PreparedWord>,
+}
+
+enum PreparedWord {
+    Alone(String),
+    Single(String),
+    Phrase(Vec<String>),
+}
+
+impl Matcher {
+    pub fn new(terms: &[Term]) -> Self {
+        let terms = terms
+            .iter()
+            .map(|term| {
+                let variants = std::iter::once(&term.text)
+                    .chain(&term.alike)
+                    .map(|word| prepare_word(word, term.whole))
+                    .collect();
+                PreparedTerm { variants }
+            })
+            .collect();
+        Self { terms }
+    }
+
+    pub fn holds_folded_parts(&self, parts: &[&str]) -> bool {
+        self.terms.iter().all(|term| {
+            term.variants.iter().any(|word| {
+                parts
+                    .iter()
+                    .any(|part| !part.is_empty() && part_holds(part, word))
+            })
+        })
+    }
+}
+
+fn prepare_word(word: &str, whole: bool) -> PreparedWord {
+    if whole && !word.chars().any(is_cjk) {
+        return PreparedWord::Alone(word.trim_matches(|c: char| !c.is_alphanumeric()).to_owned());
+    }
+    let mut parts: Vec<String> = word
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if parts.len() == 1 {
+        PreparedWord::Single(parts.remove(0))
+    } else {
+        PreparedWord::Phrase(parts)
+    }
+}
+
+fn part_holds(part: &str, word: &PreparedWord) -> bool {
+    match word {
+        PreparedWord::Alone(wanted) => holds_alone(part, wanted),
+        PreparedWord::Single(wanted) => holds_single(part, wanted),
+        PreparedWord::Phrase(wanted) => holds_phrase(part, wanted),
+    }
+}
+
+fn holds_alone(part: &str, wanted: &str) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    for (pos, _) in part.match_indices(wanted) {
+        let left_ok = part[..pos]
+            .chars()
+            .rev()
+            .take_while(|c| !c.is_whitespace())
+            .all(|c| !c.is_alphanumeric());
+        if !left_ok {
+            continue;
+        }
+        let right_ok = part[pos + wanted.len()..]
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .all(|c| !c.is_alphanumeric());
+        if right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_single(part: &str, wanted: &str) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    for (pos, _) in part.match_indices(wanted) {
+        let starts_token = pos == 0
+            || !part[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        if starts_token {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_phrase(part: &str, wanted: &[String]) -> bool {
+    let Some((first, rest)) = wanted.split_first() else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return holds_single(part, first);
+    };
+    for (pos, _) in part.match_indices(first.as_str()) {
+        let starts_token = pos == 0
+            || !part[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        if !starts_token {
+            continue;
+        }
+        let after = pos + first.len();
+        if part[after..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let mut following = part[after..]
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|token| !token.is_empty());
+        let middle_ok = middle
+            .iter()
+            .all(|expected| following.next() == Some(expected.as_str()));
+        if middle_ok
+            && following
+                .next()
+                .is_some_and(|token| token.starts_with(last))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn holds_folded_parts(parts: &[&str], terms: &[Term]) -> bool {
+    Matcher::new(terms).holds_folded_parts(parts)
+}
+
 pub fn holds(text: &str, terms: &[Term]) -> bool {
-    let chars: Vec<char> = fold(text).chars().collect();
-    let tokens = tokens_of(&chars);
-    terms
-        .iter()
-        .all(|term| !spots_of(&chars, &tokens, term).is_empty())
+    let folded = fold(text);
+    holds_folded_parts(&[&folded], terms)
 }
 
 pub const EXCERPT_CHARS: usize = 160;

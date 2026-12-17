@@ -94,29 +94,35 @@ impl Item {
             with_bytes.retain(|(id, _)| crate::identity::bears_identity(id));
         }
         with_bytes.sort_by(|a, b| a.0.cmp(b.0));
-        let mut mixed: Vec<u8> = Vec::new();
-        for (id, bytes) in with_bytes {
-            mixed.extend_from_slice(id.as_bytes());
-            mixed.push(0);
-            mixed.extend_from_slice(&crate::identity::stable(id, bytes));
-            mixed.push(0);
-        }
-        let mut unread: Vec<(&str, u64)> = self
+        let stable: Vec<(&str, std::borrow::Cow<'_, [u8]>)> = with_bytes
+            .into_iter()
+            .map(|(id, bytes)| (id, crate::identity::stable(id, bytes)))
+            .collect();
+        let mut unread: Vec<(&str, [u8; 8])> = self
             .formats
             .iter()
             .filter_map(|format| match &format.payload {
-                Payload::TooBig { size } => Some((format.id.as_str(), *size as u64)),
+                Payload::TooBig { size } => {
+                    Some((format.id.as_str(), (*size as u64).to_le_bytes()))
+                }
                 _ => None,
             })
             .collect();
         unread.sort_by(|a, b| a.0.cmp(b.0));
-        for (id, size) in unread {
-            mixed.extend_from_slice(id.as_bytes());
-            mixed.push(0);
-            mixed.extend_from_slice(&size.to_le_bytes());
-            mixed.push(0);
+        let mut slices: Vec<&[u8]> = Vec::with_capacity((stable.len() + unread.len()) * 4);
+        for (id, bytes) in &stable {
+            slices.push(id.as_bytes());
+            slices.push(&[0]);
+            slices.push(bytes.as_ref());
+            slices.push(&[0]);
         }
-        crate::hash::content_hash(&mixed)
+        for (id, size) in &unread {
+            slices.push(id.as_bytes());
+            slices.push(&[0]);
+            slices.push(size);
+            slices.push(&[0]);
+        }
+        crate::hash::content_hash_slices(&slices)
     }
 
     pub fn is_comparable(&self) -> bool {

@@ -121,3 +121,32 @@ fn scaling_to_the_size_it_already_has_changes_nothing() {
         "with a side equal to the maximum, thumbnail does not alter a single pixel"
     );
 }
+
+#[test]
+fn of_image_with_size_returns_original_dimensions_and_refuses_bombs() {
+    let bytes = png(640, 320);
+    let (size, thumb) = of_image_with_size(&bytes, MAX_SIDE).expect("thumb");
+    assert_eq!(
+        size,
+        Size {
+            width: 640,
+            height: 320
+        }
+    );
+    assert_eq!(
+        size_of(&thumb),
+        Some(Size {
+            width: MAX_SIDE,
+            height: MAX_SIDE / 2
+        })
+    );
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    bomb.extend_from_slice(&13u32.to_be_bytes());
+    bomb.extend_from_slice(b"IHDR");
+    bomb.extend_from_slice(&20000u32.to_be_bytes());
+    bomb.extend_from_slice(&20000u32.to_be_bytes());
+    bomb.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bomb.extend_from_slice(&0u32.to_be_bytes());
+    assert!(of_image_with_size(&bomb, MAX_SIDE).is_none());
+}

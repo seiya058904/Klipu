@@ -591,3 +591,45 @@ fn a_small_file_that_declares_a_huge_picture_is_refused_before_it_is_decoded() {
         "twenty thousand squared is 1.6 GB of pixels: the few bytes it arrived in say nothing"
     );
 }
+
+#[test]
+fn top_down_and_24bit_dibs_convert_accurately_on_the_fast_path() {
+    let mut top_down = Dib::rgb32(2, -2);
+    top_down.pixels = vec![
+        0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0xA0, 0xB0, 0xC0,
+        0xFF,
+    ];
+    let img = image::load_from_memory(&to_png(&top_down.build()).expect("png"))
+        .expect("decoded")
+        .to_rgb8();
+    assert_eq!(img.get_pixel(0, 0).0, [0x30, 0x20, 0x10]);
+    assert_eq!(img.get_pixel(1, 0).0, [0x60, 0x50, 0x40]);
+    assert_eq!(img.get_pixel(0, 1).0, [0x90, 0x80, 0x70]);
+    assert_eq!(img.get_pixel(1, 1).0, [0xC0, 0xB0, 0xA0]);
+
+    let mut rgb24 = Dib::rgb32(3, 2);
+    rgb24.bit_count = 24;
+    rgb24.pixels = vec![
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 0, 0,
+    ];
+    let img24 = image::load_from_memory(&to_png(&rgb24.build()).expect("png"))
+        .expect("png24")
+        .to_rgb8();
+    assert_eq!(img24.get_pixel(0, 0).0, [13, 12, 11]);
+    assert_eq!(img24.get_pixel(2, 1).0, [9, 8, 7]);
+}
+
+#[test]
+fn smooth_gradients_keep_the_compact_png_used_by_existing_histories() {
+    let mut dib = Dib::rgb32(512, 256);
+    dib.pixels = (0..512 * 256)
+        .flat_map(|i| [i as u8, (i / 512) as u8, 54, 255])
+        .collect();
+    let raw = dib.build();
+    let decoded = image::load_from_memory(&as_bmp(&raw).unwrap()).unwrap();
+    let mut expected = std::io::Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut expected, image::ImageFormat::Png)
+        .unwrap();
+    assert!(to_png(&raw).unwrap() == expected.into_inner());
+}

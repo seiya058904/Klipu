@@ -437,3 +437,22 @@ fn a_chinese_hit_is_highlighted_as_a_whole() {
     assert_eq!(hit, ["开会"]);
     assert_eq!(found.plain(), "明天下午三点开会讨论");
 }
+
+#[test]
+fn holds_folded_parts_matches_across_columns_without_re_folding() {
+    let parts = [
+        fold("https://example.test/path"),
+        fold("invoice label"),
+        fold("Safari"),
+        fold("明天开会讨论"),
+    ];
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    assert!(!super::holds_folded_parts(&refs, &terms_of("example ")));
+    assert!(super::holds_folded_parts(&refs, &terms_of("example")));
+    assert!(super::holds_folded_parts(
+        &refs,
+        &terms_of("invoice safari ")
+    ));
+    assert!(super::holds_folded_parts(&refs, &terms_of("开会 ")));
+    assert!(!super::holds_folded_parts(&refs, &terms_of("开讨 ")));
+}

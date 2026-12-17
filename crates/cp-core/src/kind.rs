@@ -104,10 +104,9 @@ pub fn classify_file(name: &str, is_directory: bool) -> Kind {
     if is_directory {
         return Kind::Folder;
     }
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return Kind::File;
+    };
     const AUDIO: &[&str] = &[
         "mp3", "m4a", "aac", "wav", "aiff", "aif", "flac", "ogg", "opus", "wma",
     ];
@@ -118,13 +117,13 @@ pub fn classify_file(name: &str, is_directory: bool) -> Kind {
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "svg", "avif",
         "ico",
     ];
-    if AUDIO.contains(&extension.as_str()) {
+    if AUDIO.iter().any(|one| one.eq_ignore_ascii_case(extension)) {
         return Kind::Audio;
     }
-    if VIDEO.contains(&extension.as_str()) {
+    if VIDEO.iter().any(|one| one.eq_ignore_ascii_case(extension)) {
         return Kind::Video;
     }
-    if IMAGE.contains(&extension.as_str()) {
+    if IMAGE.iter().any(|one| one.eq_ignore_ascii_case(extension)) {
         return Kind::Image;
     }
     Kind::File
@@ -158,68 +157,101 @@ fn is_url(text: &str) -> bool {
     if text.contains(char::is_whitespace) {
         return false;
     }
-    SCHEMES
-        .iter()
-        .any(|scheme| text.len() > scheme.len() && text.to_ascii_lowercase().starts_with(scheme))
+    SCHEMES.iter().any(|scheme| {
+        text.len() > scheme.len()
+            && text
+                .get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
 }
 
 fn is_color(text: &str) -> bool {
     if let Some(hex) = text.strip_prefix('#') {
-        return matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
+        return matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|c| c.is_ascii_hexdigit());
     }
-    let lower = text.to_ascii_lowercase();
-    for prefix in ["rgba(", "rgb(", "hsla(", "hsl("] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && let Some(inner) = rest.strip_suffix(')')
+    let Some(without_end) = text.strip_suffix(')') else {
+        return false;
+    };
+    if !matches!(
+        without_end.as_bytes().first(),
+        Some(b'r' | b'R' | b'h' | b'H')
+    ) {
+        return false;
+    }
+    for (prefix, expected) in [("rgba(", 4usize), ("rgb(", 3), ("hsla(", 4), ("hsl(", 3)] {
+        if let Some(head) = without_end.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
         {
-            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-            let expected = if prefix.starts_with("rgba") || prefix.starts_with("hsla") {
-                4
-            } else {
-                3
-            };
-            return parts.len() == expected
-                && parts.iter().all(|part| {
-                    let value = part.trim_end_matches('%');
-                    !value.is_empty() && value.parse::<f64>().is_ok()
-                });
+            let inner = &without_end[prefix.len()..];
+            let mut count = 0usize;
+            for part in inner.split(',') {
+                count += 1;
+                if count > expected {
+                    return false;
+                }
+                let value = part.trim().trim_end_matches('%');
+                if value.is_empty() || value.parse::<f64>().is_err() {
+                    return false;
+                }
+            }
+            return count == expected;
         }
     }
     false
 }
 
 fn is_ip(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.len() <= 3
-                && part.chars().all(|c| c.is_ascii_digit())
-                && part.parse::<u16>().is_ok_and(|value| value <= 255)
-        })
+    if !(7..=15).contains(&text.len()) {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in text.split('.') {
+        count += 1;
+        if count > 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || !part.parse::<u16>().is_ok_and(|value| value <= 255)
+        {
+            return false;
+        }
+    }
+    count == 4
 }
 
 fn is_uuid(text: &str) -> bool {
-    let groups: Vec<&str> = text.split('-').collect();
-    groups.len() == 5
-        && [8, 4, 4, 4, 12]
-            .iter()
-            .zip(&groups)
-            .all(|(len, group)| group.len() == *len)
-        && groups
-            .iter()
-            .all(|group| group.chars().all(|c| c.is_ascii_hexdigit()))
+    if text.len() != 36 {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_phone(text: &str) -> bool {
-    let digits = text.chars().filter(char::is_ascii_digit).count();
-    if !(7..=15).contains(&digits) {
+    if text.len() < 7 {
         return false;
     }
-    let shaped = text
-        .chars()
-        .all(|c| c.is_ascii_digit() || " ()+-.".contains(c));
-    shaped && (text.starts_with('+') || text.starts_with('(') || digits >= 9)
+    let mut digits = 0usize;
+    for b in text.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+            if digits > 15 {
+                return false;
+            }
+        } else if !matches!(b, b' ' | b'(' | b')' | b'+' | b'-' | b'.') {
+            return false;
+        }
+    }
+    digits >= 7 && (text.starts_with('+') || text.starts_with('(') || digits >= 9)
 }
 
 fn is_json(text: &str) -> bool {
@@ -237,21 +269,21 @@ fn balanced(text: &str) -> bool {
     let mut stack = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
-    for c in text.chars() {
+    for b in text.bytes() {
         if in_string {
-            match c {
+            match b {
                 _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_string = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
                 _ => {}
             }
             continue;
         }
-        match c {
-            '"' => in_string = true,
-            '{' | '[' => stack.push(c),
-            '}' if stack.pop() != Some('{') => return false,
-            ']' if stack.pop() != Some('[') => return false,
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => stack.push(b),
+            b'}' if stack.pop() != Some(b'{') => return false,
+            b']' if stack.pop() != Some(b'[') => return false,
             _ => {}
         }
     }
@@ -287,16 +319,20 @@ fn looks_like_code(text: &str) -> bool {
         "while (",
         "#!/",
     ];
-    let hits = MARKERS
-        .iter()
-        .filter(|marker| text.contains(*marker))
-        .count();
-    let lines = text.lines().count();
-    let indented = text
-        .lines()
-        .filter(|line| line.starts_with("  ") || line.starts_with('\t'))
-        .count();
-    hits >= 2 || (hits >= 1 && lines > 1 && indented > 0)
+    let mut hits = 0usize;
+    for marker in MARKERS {
+        if text.contains(marker) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    hits >= 1
+        && text.contains('\n')
+        && text
+            .lines()
+            .any(|line| line.starts_with("  ") || line.starts_with('\t'))
 }
 
 #[cfg(test)]

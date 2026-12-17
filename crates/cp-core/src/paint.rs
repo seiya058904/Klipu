@@ -11,17 +11,31 @@ pub fn rgba_of(text: &str) -> Option<Rgba> {
     if let Some(hex) = said.strip_prefix('#') {
         return from_hex(hex);
     }
-    let lower = said.to_ascii_lowercase();
+    let without_end = said.strip_suffix(')')?;
+    if !matches!(
+        without_end.as_bytes().first(),
+        Some(b'r' | b'R' | b'h' | b'H')
+    ) {
+        return None;
+    }
     for prefix in ["rgba(", "rgb(", "hsla(", "hsl("] {
-        if let Some(inner) = lower
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(')'))
+        if let Some(head) = without_end.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
         {
-            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            let inner = &without_end[prefix.len()..];
+            let mut parts = [""; 4];
+            let mut count = 0usize;
+            for part in inner.split(',') {
+                if count == 4 {
+                    return None;
+                }
+                parts[count] = part.trim();
+                count += 1;
+            }
             return if prefix.starts_with("hsl") {
-                from_hsl(&parts)
+                from_hsl(&parts[..count])
             } else {
-                from_rgb(&parts)
+                from_rgb(&parts[..count])
             };
         }
     }
@@ -29,11 +43,20 @@ pub fn rgba_of(text: &str) -> Option<Rgba> {
 }
 
 fn from_hex(hex: &str) -> Option<Rgba> {
-    let digits: Vec<u8> = hex
-        .chars()
-        .map(|one| one.to_digit(16).map(|got| got as u8))
-        .collect::<Option<_>>()?;
-    match digits.len() {
+    let bytes = hex.as_bytes();
+    if !matches!(bytes.len(), 3 | 6 | 8) {
+        return None;
+    }
+    let mut digits = [0u8; 8];
+    for (at, &b) in bytes.iter().enumerate() {
+        digits[at] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+    }
+    match bytes.len() {
         3 => Some(Rgba {
             red: digits[0] * 17,
             green: digits[1] * 17,
@@ -83,7 +106,13 @@ fn from_hsl(parts: &[&str]) -> Option<Rgba> {
     if parts.len() != 3 && parts.len() != 4 {
         return None;
     }
-    let turn: f64 = parts[0].trim_end_matches("deg").trim().parse().ok()?;
+    let hue = parts[0].trim();
+    let hue = if hue.len() >= 3 && hue[hue.len() - 3..].eq_ignore_ascii_case("deg") {
+        &hue[..hue.len() - 3]
+    } else {
+        hue
+    };
+    let turn: f64 = hue.trim().parse().ok()?;
     let turn = turn.rem_euclid(360.0) / 60.0;
     let reach = ratio(parts[1])?;
     let light = ratio(parts[2])?;

@@ -130,3 +130,55 @@ fn the_shape_of_the_hash_is_part_of_the_contract() {
     assert_eq!(BLOCKS, 16);
     assert_eq!(BLOCK, 4 * 1024);
 }
+
+#[test]
+fn sliced_hashing_matches_contiguous_hashing_across_every_boundary() {
+    let sizes = [
+        0,
+        1,
+        17,
+        4096,
+        WHOLE_UP_TO - 1,
+        WHOLE_UP_TO,
+        WHOLE_UP_TO + 1,
+        WHOLE_UP_TO + 4097,
+        1024 * 1024 + 333,
+    ];
+    for size in sizes {
+        let full: Vec<u8> = (0..size)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let cuts = [0, 3, 19, 4095, 4096, 4097, 65536, size / 2, size];
+        let mut slices: Vec<&[u8]> = Vec::new();
+        let mut prev = 0;
+        for cut in cuts {
+            let cut = cut.min(size);
+            if cut >= prev {
+                slices.push(&full[prev..cut]);
+                prev = cut;
+            }
+        }
+        if prev < size {
+            slices.push(&full[prev..]);
+        }
+        assert_eq!(
+            content_hash_slices(&slices),
+            content_hash(&full),
+            "mismatch at size {size}"
+        );
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn sliced_hash_equals_contiguous_hash_for_random_chunks(
+        chunks in proptest::collection::vec(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..500), 0..16),
+    ) {
+        let mut flat = Vec::new();
+        for chunk in &chunks {
+            flat.extend_from_slice(chunk);
+        }
+        let slices: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        proptest::prop_assert_eq!(content_hash_slices(&slices), content_hash(&flat));
+    }
+}

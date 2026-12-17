@@ -82,11 +82,33 @@ pub fn claims_of(text: &str) -> Option<Claims> {
 }
 
 fn object_of(segment: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let first = first_base64_byte(segment)?;
+    if !matches!(first, b'{' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
     let bytes = base64url(segment)?;
     match serde_json::from_slice(&bytes).ok()? {
         serde_json::Value::Object(map) => Some(map),
         _ => None,
     }
+}
+
+fn base64_value(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'-' | b'+' => Some(62),
+        b'_' | b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn first_base64_byte(segment: &str) -> Option<u8> {
+    let bytes = segment.as_bytes();
+    let a = base64_value(*bytes.first()?)?;
+    let b = base64_value(*bytes.get(1)?)?;
+    Some((a << 2) | (b >> 4))
 }
 
 fn base64url(segment: &str) -> Option<Vec<u8>> {

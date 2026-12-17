@@ -13,11 +13,13 @@ const RENDERINGS: &[&str] = &[
 ];
 
 pub fn bears_identity(id: &str) -> bool {
-    !RENDERINGS.contains(&id.to_ascii_lowercase().as_str())
+    !RENDERINGS.iter().any(|one| one.eq_ignore_ascii_case(id))
 }
 
 pub fn is_markup(id: &str) -> bool {
-    id.to_ascii_lowercase().contains("html")
+    id.as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"html"))
 }
 
 pub fn stable<'a>(id: &str, bytes: &'a [u8]) -> Cow<'a, [u8]> {
