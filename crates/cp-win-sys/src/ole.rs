@@ -35,31 +35,59 @@ impl Drop for Ole {
 }
 
 pub fn indexed_contents(format: u32, count: usize, up_to: usize) -> Vec<Option<Vec<u8>>> {
+    let wanted: Vec<usize> = (0..count).collect();
+    indexed_contents_for(format, count, &wanted, up_to)
+}
+
+pub fn indexed_contents_for(
+    format: u32,
+    count: usize,
+    wanted: &[usize],
+    up_to: usize,
+) -> Vec<Option<Vec<u8>>> {
+    if count == 0 || wanted.is_empty() {
+        return vec![None; count];
+    }
     let _ole = Ole::enter();
     let Ok(data) = (unsafe { OleGetClipboard() }) else {
         return vec![None; count];
     };
-    contents_of(&data, format, count, up_to)
+    contents_of_for(&data, format, count, wanted, up_to)
 }
 
+#[cfg(test)]
 fn contents_of(
     data: &IDataObject,
     format: u32,
     count: usize,
     up_to: usize,
 ) -> Vec<Option<Vec<u8>>> {
-    (0..count)
-        .map(|index| {
-            let indexed = i32::try_from(index).ok();
-            indexed
-                .and_then(|lindex| one_of(data, format, lindex, up_to))
-                .or_else(|| {
-                    (count == 1)
-                        .then(|| one_of(data, format, -1, up_to))
-                        .flatten()
-                })
-        })
-        .collect()
+    let wanted: Vec<usize> = (0..count).collect();
+    contents_of_for(data, format, count, &wanted, up_to)
+}
+
+fn contents_of_for(
+    data: &IDataObject,
+    format: u32,
+    count: usize,
+    wanted: &[usize],
+    up_to: usize,
+) -> Vec<Option<Vec<u8>>> {
+    let mut out = vec![None; count];
+    for &index in wanted {
+        if index >= count || out[index].is_some() {
+            continue;
+        }
+        let indexed = i32::try_from(index).ok();
+        out[index] = indexed
+            .and_then(|lindex| one_of(data, format, lindex, up_to))
+            .or_else(|| {
+                (count == 1)
+                    .then(|| one_of(data, format, -1, up_to))
+                    .flatten()
+            });
+    }
+    out
 }
 
 pub(crate) fn one_of(

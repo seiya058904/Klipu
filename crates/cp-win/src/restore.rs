@@ -117,7 +117,8 @@ pub fn ready_for(item: &Item) -> Ready {
         let Some(bytes) = payload_of(format) else {
             continue;
         };
-        let ids = writable(&format.id, bytes);
+        let need_dib = !owned.iter().any(|(kept, _)| *kept == CF_DIB);
+        let ids = writable_into(&format.id, bytes, need_dib);
         if !ids.is_empty() {
             returned += 1;
         }
@@ -193,7 +194,12 @@ fn payload_of(format: &cp_core::item::Format) -> Option<&[u8]> {
     }
 }
 
+#[cfg(test)]
 fn writable(id: &str, bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    writable_into(id, bytes, true)
+}
+
+fn writable_into(id: &str, bytes: &[u8], need_dib: bool) -> Vec<(u32, Vec<u8>)> {
     if id == SYNTHETIC_TEXT {
         return match std::str::from_utf8(bytes) {
             Ok(text) => vec![(CF_UNICODETEXT, utf16_of(text))],
@@ -201,10 +207,12 @@ fn writable(id: &str, bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
         };
     }
     if id == SYNTHETIC_IMAGE || id == PNG {
-        return image_and_bitmap(PNG, bytes, dib::from_png(bytes));
+        let raw = need_dib.then(|| dib::from_png(bytes)).flatten();
+        return image_and_bitmap(PNG, bytes, raw);
     }
     if id == SYNTHETIC_JPEG || id == JFIF {
-        return image_and_bitmap(JFIF, bytes, dib::from_jpeg(bytes));
+        let raw = need_dib.then(|| dib::from_jpeg(bytes)).flatten();
+        return image_and_bitmap(JFIF, bytes, raw);
     }
     id_of(id).map_or_else(Vec::new, |id| vec![(id, bytes.to_vec())])
 }

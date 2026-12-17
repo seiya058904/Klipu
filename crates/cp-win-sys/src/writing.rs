@@ -12,17 +12,12 @@ pub enum Written {
 
 impl Clipboard<'_> {
     pub fn replace(&self, entries: &[(u32, &[u8])]) -> Written {
-        if entries.is_empty() {
+        if entries.is_empty() || !self.opened_to_write() {
             return Written::Refused;
         }
         let Some(ready) = reserved(entries) else {
             return Written::Refused;
         };
-
-        if !self.opened_to_write() {
-            release(&ready);
-            return Written::Refused;
-        }
         if unsafe { EmptyClipboard() }.is_err() {
             release(&ready);
             return Written::Refused;
@@ -77,9 +72,12 @@ fn block_of(bytes: &[u8]) -> Option<HGLOBAL> {
 }
 
 pub fn utf16_of(text: &str) -> Vec<u8> {
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    units.push(0);
-    units.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+    let mut out = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 pub fn text_of(bytes: &[u8]) -> Option<String> {

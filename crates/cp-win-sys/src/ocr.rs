@@ -2,8 +2,7 @@ use windows::Graphics::Imaging::{BitmapDecoder, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::core::RuntimeType;
-use windows_future::AsyncStatus;
-use windows_future::IAsyncOperation;
+use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -19,13 +18,19 @@ pub fn text_in(image: &[u8]) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn finished<T: RuntimeType>(operation: IAsyncOperation<T>) -> Option<T> {
-    let until = std::time::Instant::now() + PATIENCE;
-    while operation.Status().ok()? == AsyncStatus::Started {
-        if std::time::Instant::now() > until {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+fn finished<T: RuntimeType + 'static>(operation: IAsyncOperation<T>) -> Option<T> {
+    if operation.Status().ok()? != AsyncStatus::Started {
+        return operation.GetResults().ok();
+    }
+    let (signal, done) = std::sync::mpsc::channel();
+    let handler = AsyncOperationCompletedHandler::new(move |_, _| {
+        let _ = signal.send(());
+        Ok(())
+    });
+    operation.SetCompleted(&handler).ok()?;
+    if done.recv_timeout(PATIENCE).is_err() && operation.Status().ok()? == AsyncStatus::Started {
+        let _ = operation.Cancel();
+        return None;
     }
     operation.GetResults().ok()
 }

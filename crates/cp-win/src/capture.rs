@@ -5,7 +5,7 @@ use cp_core::formats::{Family, Refusal, Take};
 use cp_core::item::{BLOB_UP_TO, Format, Item, Payload, SYNTHETIC_IMAGE};
 use cp_core::kind::{self, Kind};
 use cp_core::reading;
-use cp_win_sys::clipboard::{self, Clipboard};
+use cp_win_sys::clipboard::{self, Clipboard, ReadBytes};
 use cp_win_sys::formats::name_of;
 use cp_win_sys::writing::text_of;
 
@@ -111,13 +111,17 @@ pub fn capture(clipboard: &Clipboard) -> Captured {
         if formats.iter().any(|kept| kept.id == *name) {
             continue;
         }
-        let payload = payload_for(clipboard, family, *id, name, &offered);
+        let payload = payload_for(family, name, &offered, || {
+            clipboard.bytes_up_to(*id, BLOB_UP_TO)
+        });
         formats.push(Format {
             id: name.clone(),
             payload,
         });
     }
-    if let Some(png) = transcoded_image(clipboard, &ids, &names, &offered) {
+    if family != Some(Family::Files)
+        && let Some(png) = transcoded_image(clipboard, &ids, &names, &offered, &formats)
+    {
         formats.push(png);
     }
     if virtual_only {
@@ -141,28 +145,29 @@ fn asked_not_to_be_kept(clipboard: &Clipboard, ids: &[u32], names: &[String]) ->
 }
 
 fn payload_for(
-    clipboard: &Clipboard,
     family: Option<Family>,
-    id: u32,
     name: &str,
     offered: &[&str],
+    read_bytes: impl FnOnce() -> ReadBytes,
 ) -> Payload {
     if CATALOG.decide_in(family, name) != Take::Payload {
         return Payload::Announced { size: None };
     }
     if CATALOG.costlier_twin(name, offered) {
-        return Payload::Announced {
-            size: clipboard.size_of(id),
-        };
+        return Payload::Announced { size: None };
     }
-    match read(clipboard, id) {
-        Some(bytes) => Payload::stored(bytes),
-        None => Payload::Absent,
+    match read_bytes() {
+        ReadBytes::Bytes(bytes) => Payload::stored(bytes),
+        ReadBytes::TooBig { size } => Payload::TooBig { size },
+        ReadBytes::Missing => Payload::Absent,
     }
 }
 
 fn read(clipboard: &Clipboard, id: u32) -> Option<Vec<u8>> {
-    clipboard.bytes(id)
+    match clipboard.bytes_up_to(id, BLOB_UP_TO) {
+        ReadBytes::Bytes(bytes) => Some(bytes),
+        ReadBytes::TooBig { .. } | ReadBytes::Missing => None,
+    }
 }
 
 fn transcoded_image(
@@ -170,17 +175,33 @@ fn transcoded_image(
     ids: &[u32],
     names: &[String],
     offered: &[&str],
+    formats: &[Format],
 ) -> Option<Format> {
     let chosen = CATALOG.preferred_image(offered)?;
     if !chosen.starts_with("CF_DIB") {
         return None;
+    }
+    if let Some(existing) = formats.iter().find(|one| one.id == chosen) {
+        match &existing.payload {
+            Payload::Inline(raw) | Payload::Blob(raw) => {
+                let png = dib::to_png(raw)?;
+                return Some(Format {
+                    id: SYNTHETIC_IMAGE.into(),
+                    payload: Payload::stored(png),
+                });
+            }
+            Payload::TooBig { size } if *size <= dib::LARGEST_BITMAP => {}
+            _ => return None,
+        }
     }
     let id = ids
         .iter()
         .zip(names)
         .find(|(_, name)| name.as_str() == chosen)
         .map(|(id, _)| *id)?;
-    let raw = read(clipboard, id)?;
+    let ReadBytes::Bytes(raw) = clipboard.bytes_up_to(id, dib::LARGEST_BITMAP) else {
+        return None;
+    };
     let png = dib::to_png(&raw)?;
     Some(Format {
         id: SYNTHETIC_IMAGE.into(),
@@ -239,7 +260,17 @@ fn with_virtual_contents(item: Item) -> Item {
     let Some(contents_id) = cp_win_sys::formats::id_of(CONTENTS) else {
         return item;
     };
-    let delivered = cp_win_sys::ole::indexed_contents(contents_id, described.len(), BLOB_UP_TO);
+    let wanted: Vec<usize> = item
+        .formats
+        .iter()
+        .filter(|one| matches!(one.payload, Payload::Absent))
+        .filter_map(|one| virtual_files::index_of(&one.id))
+        .collect();
+    if wanted.is_empty() {
+        return item;
+    }
+    let delivered =
+        cp_win_sys::ole::indexed_contents_for(contents_id, described.len(), &wanted, BLOB_UP_TO);
     filled_with(item, &described, &delivered)
 }
 

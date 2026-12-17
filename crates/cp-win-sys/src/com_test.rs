@@ -21,3 +21,14 @@ fn entering_twice_is_not_a_problem() {
     drop(second);
     drop(first);
 }
+
+#[test]
+fn verbatim_drive_and_unc_prefixes_both_reach_the_shell_cleanly() {
+    assert_eq!(strip_verbatim(r"\\?\C:\docs\note.txt"), r"C:\docs\note.txt");
+    assert_eq!(
+        strip_verbatim(r"\\?\UNC\server\share\note.txt"),
+        r"\\server\share\note.txt"
+    );
+    assert_eq!(strip_verbatim(r"\\?\unc\server\share"), r"\\server\share");
+    assert_eq!(strip_verbatim(r"C:\plain\note.txt"), r"C:\plain\note.txt");
+}

@@ -500,3 +500,16 @@ fn a_picture_on_the_clipboard_crosses_as_a_png_and_not_as_its_raw_bitmap() {
         "a bitmap off the clipboard is transcoded, because nothing else reads a raw DIB"
     );
 }
+
+#[test]
+fn costly_twins_and_file_previews_never_request_bitmap_bytes() {
+    for (family, offered) in [
+        (Family::Image, ["PNG", "CF_DIB"]),
+        (Family::Files, ["CF_HDROP", "CF_DIB"]),
+    ] {
+        let got = payload_for(Some(family), "CF_DIB", &offered, || {
+            panic!("rendered a bitmap")
+        });
+        assert_eq!(got, Payload::Announced { size: None });
+    }
+}

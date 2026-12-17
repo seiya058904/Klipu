@@ -108,6 +108,13 @@ impl Drop for Coming {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadBytes {
+    Bytes(Vec<u8>),
+    TooBig { size: usize },
+    Missing,
+}
+
 #[derive(PartialEq, Eq)]
 enum For {
     Reading,
@@ -216,11 +223,20 @@ impl<'a> Clipboard<'a> {
     }
 
     pub fn bytes(&self, id: u32) -> Option<Vec<u8>> {
-        let handle = unsafe { GetClipboardData(id) }.ok()?;
-        if handle.is_invalid() {
-            return None;
+        match self.bytes_up_to(id, usize::MAX) {
+            ReadBytes::Bytes(bytes) => Some(bytes),
+            ReadBytes::TooBig { .. } | ReadBytes::Missing => None,
         }
-        global_bytes(HGLOBAL(handle.0), usize::MAX)
+    }
+
+    pub fn bytes_up_to(&self, id: u32, up_to: usize) -> ReadBytes {
+        let Ok(handle) = (unsafe { GetClipboardData(id) }) else {
+            return ReadBytes::Missing;
+        };
+        if handle.is_invalid() {
+            return ReadBytes::Missing;
+        }
+        read_global_bytes(HGLOBAL(handle.0), up_to)
     }
 
     pub fn size_of(&self, id: u32) -> Option<usize> {
@@ -240,21 +256,31 @@ impl Drop for Clipboard<'_> {
     }
 }
 
-pub(crate) fn global_bytes(global: HGLOBAL, up_to: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_global_bytes(global: HGLOBAL, up_to: usize) -> ReadBytes {
     let size = unsafe { GlobalSize(global) };
-    if size == 0 || size > up_to {
-        return None;
+    if size == 0 {
+        return ReadBytes::Missing;
+    }
+    if size > up_to {
+        return ReadBytes::TooBig { size };
     }
 
     let address = unsafe { GlobalLock(global) };
     if address.is_null() {
-        return None;
+        return ReadBytes::Missing;
     }
 
     let bytes = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), size) }.to_vec();
 
     let _ = unsafe { GlobalUnlock(global) };
-    Some(bytes)
+    ReadBytes::Bytes(bytes)
+}
+
+pub(crate) fn global_bytes(global: HGLOBAL, up_to: usize) -> Option<Vec<u8>> {
+    match read_global_bytes(global, up_to) {
+        ReadBytes::Bytes(bytes) => Some(bytes),
+        ReadBytes::TooBig { .. } | ReadBytes::Missing => None,
+    }
 }
 
 pub fn holds(name: &str) -> bool {

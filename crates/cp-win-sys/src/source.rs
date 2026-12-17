@@ -1,5 +1,5 @@
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH, UNICODE_STRING};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HWND, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -17,22 +17,34 @@ pub fn process_of(window: HWND) -> Option<u32> {
 
 pub fn name_of(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buffer = [0u16; MAX_PATH as usize];
-    let mut written = buffer.len() as u32;
-
-    let queried = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buffer.as_mut_ptr()),
-            &mut written,
-        )
+    let mut capacity = 1024usize;
+    let mut buffer = vec![0u16; capacity];
+    let found = loop {
+        let mut written = buffer.len() as u32;
+        let queried = unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buffer.as_mut_ptr()),
+                &mut written,
+            )
+        };
+        match queried {
+            Ok(()) => {
+                let path = String::from_utf16_lossy(&buffer[..written as usize]);
+                break Some(stem_of(&path));
+            }
+            Err(err)
+                if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && capacity < 32_768 =>
+            {
+                capacity = (capacity * 2).min(32_768);
+                buffer.resize(capacity, 0);
+            }
+            Err(_) => break None,
+        }
     };
-
     let _ = unsafe { CloseHandle(process) };
-    queried.ok()?;
-    let path = String::from_utf16_lossy(&buffer[..written as usize]);
-    Some(stem_of(&path))
+    found
 }
 
 pub fn class_of(window: HWND) -> Option<String> {
@@ -65,8 +77,7 @@ pub fn process_hosts_a_pseudoconsole(parent: u32) -> bool {
 }
 
 pub fn is_console_host(exe: &str) -> bool {
-    let exe = exe.to_ascii_lowercase();
-    exe == "conhost.exe" || exe == "openconsole.exe"
+    exe.eq_ignore_ascii_case("conhost.exe") || exe.eq_ignore_ascii_case("openconsole.exe")
 }
 
 pub fn is_headless(command_line: &str) -> bool {
@@ -76,17 +87,37 @@ pub fn is_headless(command_line: &str) -> bool {
 }
 
 fn children_of(parent: u32) -> Vec<(u32, String)> {
-    every_process()
-        .into_iter()
-        .filter(|(_, above, _)| *above == parent)
-        .map(|(pid, _, name)| (pid, name))
-        .collect()
+    let mut found = Vec::new();
+    for_each_process(|entry| {
+        if entry.th32ParentProcessID == parent {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            found.push((
+                entry.th32ProcessID,
+                String::from_utf16_lossy(&entry.szExeFile[..end]),
+            ));
+        }
+        true
+    });
+    found
 }
 
 pub fn parent_of(pid: u32) -> Option<u32> {
-    parent_in(&every_process(), pid)
+    let mut found = None;
+    for_each_process(|entry| {
+        if entry.th32ProcessID == pid {
+            found = (entry.th32ParentProcessID != 0).then_some(entry.th32ParentProcessID);
+            return false;
+        }
+        true
+    });
+    found
 }
 
+#[cfg(test)]
 fn parent_in(processes: &[(u32, u32, String)], pid: u32) -> Option<u32> {
     processes
         .iter()
@@ -94,31 +125,22 @@ fn parent_in(processes: &[(u32, u32, String)], pid: u32) -> Option<u32> {
         .map(|(_, above, _)| *above)
 }
 
-fn every_process() -> Vec<(u32, u32, String)> {
+fn for_each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> bool) {
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return Vec::new();
+        return;
     };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
     while more {
-        let end = entry
-            .szExeFile
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(entry.szExeFile.len());
-        found.push((
-            entry.th32ProcessID,
-            entry.th32ParentProcessID,
-            String::from_utf16_lossy(&entry.szExeFile[..end]),
-        ));
+        if !visit(&entry) {
+            break;
+        }
         more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
     let _ = unsafe { CloseHandle(snapshot) };
-    found
 }
 
 fn command_line_of(pid: u32) -> Option<String> {

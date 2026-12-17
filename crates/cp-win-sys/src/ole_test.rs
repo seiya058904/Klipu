@@ -188,3 +188,19 @@ fn a_lone_file_may_answer_without_an_index_but_a_missing_one_stays_missing() {
     assert_eq!(contents_of(&nothing, OFFERED, 1, CHUNK), vec![None]);
     assert_eq!(contents_of(&nothing, OFFERED, 2, CHUNK), vec![None, None]);
 }
+
+#[test]
+fn selective_reads_fetch_only_wanted_indices() {
+    let _ole = Ole::enter();
+    let data = a_source();
+    offer(&data, 0, in_stream(b"payload"));
+    let got = contents_of_for(&data, OFFERED, 3, &[0, 2, 99], CHUNK);
+    assert_eq!(
+        got,
+        vec![Some(b"payload".to_vec()), None, Some(b"payload".to_vec())]
+    );
+    assert_eq!(
+        indexed_contents_for(OFFERED, 3, &[], CHUNK),
+        vec![None, None, None]
+    );
+}

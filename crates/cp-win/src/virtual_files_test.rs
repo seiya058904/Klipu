@@ -248,3 +248,53 @@ fn an_item_without_virtual_files_has_nothing_to_materialize() {
     assert_eq!(materialize(&announced, &root), None);
     assert!(!root.exists(), "with no files, no folder is created");
 }
+
+#[test]
+fn windows_reserved_device_names_are_refused_in_virtual_paths() {
+    for bad in [
+        "CON",
+        "con.txt",
+        "NUL .zip",
+        "dir\\PRN.log",
+        "AUX",
+        "com1",
+        "COM9.bin",
+        "lpt1.txt",
+        "sub/LPT3 .dat",
+    ] {
+        assert_eq!(relative_path_of(bad), None, "{bad:?} must be refused");
+    }
+    for ok in ["console.txt", "com10.txt", "lpt0.txt", "my_nul.txt"] {
+        assert!(relative_path_of(ok).is_some(), "{ok:?} is safe");
+    }
+}
+
+#[test]
+fn sweep_pastes_removes_only_expired_fingerprint_folders() {
+    let root = scratch("sweep");
+    let stale = root.join("0123456789abcdef");
+    let fresh = root.join("fedcba9876543210");
+    let dragged = root.join("dragged");
+    let seen = root.join("seen");
+    for dir in [&stale, &fresh, &dragged, &seen] {
+        std::fs::create_dir_all(dir).expect("dir");
+        std::fs::write(dir.join("file.txt"), b"x").expect("file");
+    }
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(7200);
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(stale.join("file.txt"))
+        .and_then(|file| file.set_modified(old));
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(dragged.join("file.txt"))
+        .and_then(|file| file.set_modified(old));
+    let swept = sweep_pastes(&root, now + Duration::from_secs(7200), PASTES_KEPT_FOR);
+    assert_eq!(swept, 2);
+    assert!(!stale.exists());
+    assert!(!fresh.exists());
+    assert!(dragged.exists(), "dragged is never swept by sweep_pastes");
+    assert!(seen.exists(), "seen is never swept by sweep_pastes");
+    std::fs::remove_dir_all(&root).ok();
+}

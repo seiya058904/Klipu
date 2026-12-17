@@ -1,8 +1,10 @@
 use cp_core::item::{Format, Item, Payload};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub const DESCRIPTOR: &str = "FileGroupDescriptorW";
 pub const CONTENTS: &str = "FileContents";
+pub const PASTES_KEPT_FOR: Duration = Duration::from_secs(60 * 60);
 const CONTENTS_PREFIX: &str = "FileContents#";
 
 const ENTRY: usize = 592;
@@ -88,11 +90,25 @@ pub fn is_virtual(id: &str) -> bool {
     id == DESCRIPTOR || id == CONTENTS || index_of(id).is_some()
 }
 
+fn is_reserved_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    matches!(stem.len(), 3 | 4)
+        && (stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL")
+            || (stem.len() == 4
+                && (stem[..3].eq_ignore_ascii_case("COM")
+                    || stem[..3].eq_ignore_ascii_case("LPT"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9')))
+}
+
 pub fn relative_path_of(name: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in name.split(['\\', '/']) {
         let unsafe_part = part.is_empty()
             || part.ends_with([' ', '.'])
+            || is_reserved_device_name(part)
             || part
                 .chars()
                 .any(|c| c.is_control() || FORBIDDEN.contains(c));
@@ -104,10 +120,66 @@ pub fn relative_path_of(name: &str) -> Option<PathBuf> {
     (out.components().next().is_some()).then_some(out)
 }
 
+fn is_fingerprint_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|text| {
+        text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn last_touched(dir: &Path) -> Option<SystemTime> {
+    let mut latest = std::fs::symlink_metadata(dir)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if let Ok(at) = meta.modified() {
+                latest = Some(latest.map_or(at, |prev| prev.max(at)));
+            }
+            if meta.file_type().is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    latest
+}
+
+pub fn sweep_pastes(dir: &Path, now: SystemTime, kept_for: Duration) -> usize {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut gone = 0;
+    for one in read.flatten() {
+        if !is_fingerprint_dir(&one.file_name()) {
+            continue;
+        }
+        let path = one.path();
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir()) {
+            continue;
+        }
+        let old = last_touched(&path)
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|since| since > kept_for);
+        if old && std::fs::remove_dir_all(&path).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
+}
+
 pub fn materialize(item: &Item, root: &Path) -> Option<Materialized> {
     let described = described_in(bytes_of(item.format(DESCRIPTOR)?)?);
     if described.is_empty() {
         return None;
+    }
+    if root.exists() {
+        sweep_pastes(root, SystemTime::now(), PASTES_KEPT_FOR);
     }
     let dir = root.join(format!("{:016x}", item.fingerprint()));
     let mut paths: Vec<PathBuf> = Vec::new();
