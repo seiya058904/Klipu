@@ -130,7 +130,7 @@ fn click(panel: &Panel, at: LogicalPosition, hold: u64) {
 }
 
 #[test]
-fn a_double_click_pastes_the_card_under_it_whatever_was_open_and_however_slow() {
+fn a_double_click_only_pastes_when_both_clicks_hit_the_same_card() {
     the_card_opened_at_the_bottom_ends_up_whole_on_screen();
     let mut failed = Vec::new();
     for gap in [150u64, 250, 350, 400] {
@@ -159,7 +159,12 @@ fn a_double_click_pastes_the_card_under_it_whatever_was_open_and_however_slow() 
             tick(600);
             let pasted = bench.pasted.borrow().clone();
             let moved = bench.moved.borrow().clone();
-            if pasted != [target as i32] || moved.iter().any(|&one| one != target as i32) {
+            let valid = match (open_first, target) {
+                (Some(2), 2) | (Some(1), 1) => pasted.is_empty() && moved == [target as i32, 3],
+                (Some(1), 2) => pasted.is_empty() && moved == [2, 5],
+                _ => pasted == [target as i32] && moved == [target as i32],
+            };
+            if !valid {
                 failed.push(format!(
                     "{gap} ms, open {open_first:?}, card {target}: pasted {pasted:?}, clicked {moved:?}"
                 ));
@@ -208,4 +213,33 @@ fn enter_with_the_pointer_away_pastes_the_card_chosen_by_keys() {
     bench.panel.set_hovered(-1);
     press(&bench.panel, slint::platform::Key::Return);
     assert_eq!(*bench.pasted.borrow(), [2]);
+}
+
+#[test]
+fn image_wheel_and_rail_move_the_grid_independently() {
+    let b = bench(100);
+    let panel = &b.panel;
+    panel.set_grid_lines(Rc::new(VecModel::from((0..50).collect::<Vec<i32>>())).into());
+    panel.set_layout("image".into());
+    tick(600);
+    let y = 350.0;
+    let list = panel.get_scroll_y();
+    panel.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(200.0, y),
+        delta_x: 0.0,
+        delta_y: -60.0,
+    });
+    tick(600);
+    let wheel = panel.get_grid_scroll_y();
+    assert!(wheel < 0.0);
+    click(panel, LogicalPosition::new(475.0, y), 60);
+    tick(600);
+    assert!(
+        panel.get_grid_scroll_y() < wheel,
+        "wheel {wheel} rail {} top {} height {}",
+        panel.get_grid_scroll_y(),
+        panel.get_list_top(),
+        panel.get_viewport_height()
+    );
+    assert_eq!(panel.get_scroll_y(), list);
 }

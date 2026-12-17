@@ -207,15 +207,15 @@ export component Panel inherits Window {
                                         root.remove(root.cards[root.current].id);
                                         return accept;
                                     }
-                                    if event.text == "p" && event.modifiers.control && root.current >= 0 {
+                                    if (event.text == "p" || event.text == "P") && event.modifiers.control && root.current >= 0 {
                                         root.pin(root.cards[root.current].id, !root.cards[root.current].pinned);
                                         return accept;
                                     }
-                                    if event.text == "o" && event.modifiers.control && root.current >= 0 {
+                                    if (event.text == "o" || event.text == "O") && event.modifiers.control && root.current >= 0 {
                                         root.open-asked(root.cards[root.current].id);
                                         return accept;
                                     }
-                                    if (event.text == Key.F2 || (event.text == "e" && event.modifiers.control))
+                                    if (event.text == Key.F2 || ((event.text == "e" || event.text == "E") && event.modifiers.control))
                                         && root.current >= 0
                                         && root.layout != "image" {
                                         root.naming = root.cards[root.current].id;
@@ -334,6 +334,7 @@ export component Panel inherits Window {
                             border-width: 1px;
                             border-color: Theme.field-border;
                             accessible-role: AccessibleRole.button;
+                            accessible-label: Words.clear-filters;
                             Icon {
                                 source: @image-url("../assets/icons/x.svg");
                                 width: 12px;
@@ -433,11 +434,19 @@ export component Panel inherits Window {
                         root.gliding = true;
                         root.hovered = -1;
                         root.stirred(-1);
-                        list.content-y = clamp(
-                            list.content-y + event.delta-y * 1.6,
-                            min(0px, list.visible-height - list.content-height),
-                            0px
-                        );
+                        if (root.layout == "image") {
+                            grid.content-y = clamp(
+                                grid.content-y + event.delta-y * 1.6,
+                                min(0px, grid.visible-height - grid.content-height),
+                                0px
+                            );
+                        } else {
+                            list.content-y = clamp(
+                                list.content-y + event.delta-y * 1.6,
+                                min(0px, list.visible-height - list.content-height),
+                                0px
+                            );
+                        }
                         return accept;
                     }
                 grid := ListView {
@@ -579,10 +588,10 @@ export component Panel inherits Window {
                             width: parent.width - 20px;
                             height: parent.height - (card.heads-group ? Theme.row-head : 0px) - 6px;
                             chosen(id, px, py) => {
-                                if (root.last-chosen >= 0 && animation-tick() - root.last-at < Theme.double-click
+                                if (root.last-chosen == id && id >= 0 && animation-tick() - root.last-at < Theme.double-click
                                     && (px - root.last-x) * (px - root.last-x) / 1px + (py - root.last-y) * (py - root.last-y) / 1px
                                         < Theme.double-reach * Theme.double-reach / 1px) {
-                                    root.paste(root.last-chosen);
+                                    root.paste(id);
                                     root.last-chosen = -1;
                                     return;
                                 }
@@ -619,15 +628,21 @@ export component Panel inherits Window {
                 }
                 }
                 rail := Rectangle {
+                    property <bool> on-grid: root.layout == "image";
+                    property <length> view-h: on-grid ? grid.visible-height : list.visible-height;
+                    property <length> total-h: on-grid ? grid.content-height : list.content-height;
+                    property <length> cur-y: on-grid ? grid.content-y : list.content-y;
                     property <length> anchor;
                     property <length> from;
-                    property <length> hidden: min(0px, list.visible-height - list.content-height);
-                    property <bool> needed: list.content-height > list.visible-height;
+                    property <length> hidden: min(0px, view-h - total-h);
+                    property <bool> needed: view-h > 0px && total-h > view-h;
                     property <length> knob-height: needed
-                        ? max(30px, list.visible-height * list.visible-height / list.content-height)
+                        ? min(view-h, max(30px, view-h * view-h / total-h))
                         : 0px;
-                    property <length> knob-y: needed
-                        ? -list.content-y / list.content-height * list.visible-height
+                    property <length> travel: view-h - knob-height;
+                    property <float> scale: travel > 0px ? -hidden / travel : 0;
+                    property <length> knob-y: scale > 0
+                        ? -cur-y / scale
                         : 0px;
                     x: parent.width - 13px;
                     width: 13px;
@@ -647,26 +662,43 @@ export component Panel inherits Window {
                     grip := TouchArea {
                         enabled: rail.needed;
                         pointer-event(event) => {
-                            if (event.kind == PointerEventKind.down) {
+                            if (event.kind == PointerEventKind.down && rail.view-h > 0px) {
                                 root.gliding = false;
+                                root.last-chosen = -1;
                                 if (self.mouse-y < rail.knob-y || self.mouse-y > rail.knob-y + rail.knob-height) {
+                                    if (rail.on-grid) {
+                                        grid.content-y = clamp(
+                                            -(self.mouse-y - rail.knob-height / 2) * rail.scale,
+                                            rail.hidden,
+                                            0px
+                                        );
+                                    } else {
+                                        list.content-y = clamp(
+                                            -(self.mouse-y - rail.knob-height / 2) * rail.scale,
+                                            rail.hidden,
+                                            0px
+                                        );
+                                    }
+                                }
+                                rail.anchor = self.mouse-y;
+                                rail.from = rail.on-grid ? grid.content-y : list.content-y;
+                            }
+                        }
+                        moved => {
+                            if (self.pressed && rail.view-h > 0px) {
+                                if (rail.on-grid) {
+                                    grid.content-y = clamp(
+                                        rail.from - (self.mouse-y - rail.anchor) * rail.scale,
+                                        rail.hidden,
+                                        0px
+                                    );
+                                } else {
                                     list.content-y = clamp(
-                                        -(self.mouse-y - rail.knob-height / 2) * list.content-height / list.visible-height,
+                                        rail.from - (self.mouse-y - rail.anchor) * rail.scale,
                                         rail.hidden,
                                         0px
                                     );
                                 }
-                                rail.anchor = self.mouse-y;
-                                rail.from = list.content-y;
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
-                                list.content-y = clamp(
-                                    rail.from - (self.mouse-y - rail.anchor) * list.content-height / list.visible-height,
-                                    rail.hidden,
-                                    0px
-                                );
                             }
                         }
                     }
@@ -712,6 +744,7 @@ export component Panel inherits Window {
                     }
                     Action {
                         icon: @image-url("../assets/icons/settings.svg");
+                        says: Words.settings;
                         y: (parent.height - 22px) / 2;
                         pressed => { root.ask-settings(); }
                     }

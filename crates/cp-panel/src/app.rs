@@ -44,9 +44,12 @@ struct State {
     rows: Option<Rc<Rows>>,
     options: Options,
     metrics: Metrics,
+    thumbs: Rc<RefCell<crate::model::ThumbCache>>,
     typing: slint::Timer,
     leaving: slint::Timer,
     pointing: slint::Timer,
+    complaining: slint::Timer,
+    footer: Arc<std::sync::Mutex<String>>,
     last_refresh: Duration,
     kept: crate::kept::Shelf,
     generation: Arc<AtomicU64>,
@@ -99,7 +102,13 @@ impl App {
             shut_lines: kept.look.density.shut_lines(),
         };
         let generation = Arc::new(AtomicU64::new(0));
-        let counter = spawn_counter(options.db.clone(), panel.as_weak(), generation.clone());
+        let footer = Arc::new(std::sync::Mutex::new(String::new()));
+        let counter = spawn_counter(
+            options.db.clone(),
+            panel.as_weak(),
+            generation.clone(),
+            footer.clone(),
+        );
         let state = Rc::new(RefCell::new(State {
             store: Rc::new(store),
             engine: None,
@@ -112,9 +121,12 @@ impl App {
             rows: None,
             options,
             metrics,
+            thumbs: Rc::new(RefCell::new(crate::model::ThumbCache::default())),
             typing: slint::Timer::default(),
             leaving: slint::Timer::default(),
             pointing: slint::Timer::default(),
+            complaining: slint::Timer::default(),
+            footer,
             last_refresh: Duration::ZERO,
             kept: crate::kept::Shelf::new(kept),
             generation,
@@ -427,7 +439,7 @@ impl App {
                 if handed {
                     deliver(&ui, &state);
                 } else {
-                    complain(&ui, busy());
+                    complain(&ui, &state, busy());
                 }
             }
         });
@@ -442,9 +454,9 @@ impl App {
             if let Some(ui) = ui.upgrade() {
                 if handed {
                     following(&ui, &state, i64::from(id));
-                    complain(&ui, crate::say::pick("已复制", "copied"));
+                    complain(&ui, &state, crate::say::pick("已复制", "copied"));
                 } else {
-                    complain(&ui, busy());
+                    complain(&ui, &state, busy());
                 }
             }
         });
@@ -553,7 +565,7 @@ impl App {
             if let Some(ui) = ui.upgrade() {
                 match done {
                     Ok(()) => deliver(&ui, &state),
-                    Err(refused) => complain(&ui, refused.said()),
+                    Err(refused) => complain(&ui, &state, refused.said()),
                 }
             }
         });
@@ -584,16 +596,16 @@ impl App {
                     }
                     step_aside(&ui, &state, Leaving::Away);
                 }
-                Reached::NoLink => complain(&ui, crate::excuse::cannot_open_link()),
+                Reached::NoLink => complain(&ui, &state, crate::excuse::cannot_open_link()),
                 Reached::Missing => {
                     let now = now_ms();
                     if let Err(why) = state.borrow().store.mark_broken(i64::from(id), now) {
                         note(&format!("{id} could not be marked as gone: {why}"));
                     }
                     keeping_place(&ui, &state);
-                    complain(&ui, crate::excuse::cannot_open());
+                    complain(&ui, &state, crate::excuse::cannot_open());
                 }
-                Reached::Refused => complain(&ui, crate::excuse::cannot_open()),
+                Reached::Refused => complain(&ui, &state, crate::excuse::cannot_open()),
             }
         });
     }
@@ -659,7 +671,7 @@ impl App {
             if let Some(ui) = ui.upgrade() {
                 ui.set_naming(-1);
                 if !landed {
-                    complain(&ui, crate::excuse::cannot_name());
+                    complain(&ui, &state, crate::excuse::cannot_name());
                 }
                 keeping_place(&ui, &state);
             }
@@ -826,7 +838,7 @@ struct Refresh {
 fn begin_refresh(ui: &Panel, state: &Rc<RefCell<State>>, keep: bool) {
     let started = Instant::now();
     let now = now_ms();
-    let (store, filter, base, metrics, keys, generation, keep) = {
+    let (store, filter, base, metrics, thumbs, keys, generation, keep) = {
         let state = state.borrow();
         state.typing.stop();
         state.pointing.stop();
@@ -838,18 +850,20 @@ fn begin_refresh(ui: &Panel, state: &Rc<RefCell<State>>, keep: bool) {
             filter,
             base_filter_of(&state),
             state.metrics,
+            state.thumbs.clone(),
             state.tags.clone(),
             state.generation.fetch_add(1, Ordering::SeqCst) + 1,
             keep,
         )
     };
     ui.invoke_results_changed();
-    let rows = Rows::open(
+    let rows = Rows::open_with_thumbs(
         store,
         filter.clone(),
         now,
         metrics,
         Some(crate::model::by_the_quarter(here::utc_offset_at)),
+        thumbs,
     );
     advance_refresh(
         ui,
@@ -979,6 +993,7 @@ fn spawn_counter(
     db: std::path::PathBuf,
     ui: slint::Weak<Panel>,
     generation: Arc<AtomicU64>,
+    saved_footer: Arc<std::sync::Mutex<String>>,
 ) -> mpsc::Sender<Request> {
     let (tx, rx) = mpsc::channel::<Request>();
     let spawned = std::thread::Builder::new()
@@ -998,30 +1013,30 @@ fn spawn_counter(
                 if request.generation != generation.load(Ordering::SeqCst) {
                     continue;
                 }
-                let pinned = store
-                    .count_matching(&Filter {
-                        pinned_only: true,
-                        ..request.base.clone()
-                    })
-                    .unwrap_or(0);
-                let facets = store.facets(&request.base).unwrap_or_default();
-                let shown = store.count_matching(&request.full).unwrap_or(0);
+                let summary = store
+                    .summary(&request.base, &request.full)
+                    .unwrap_or_default();
                 if request.generation != generation.load(Ordering::SeqCst) {
                     continue;
                 }
-                let chips = chips_of(&facets, &request.keys);
-                let footer = count_text(shown);
-                let anchored = compact(pinned);
+                let chips = chips_of(&summary.facets, &request.keys);
+                let footer = count_text(summary.shown);
+                let anchored = compact(summary.pinned);
                 let only_anchored = request.full.pinned_only;
                 let mine = request.generation;
                 let clock = generation.clone();
+                let latest_footer = saved_footer.clone();
                 let _ = ui.upgrade_in_event_loop(move |panel| {
                     if mine != clock.load(Ordering::SeqCst) {
                         return;
                     }
+                    if let Ok(mut kept) = latest_footer.lock() {
+                        *kept = footer.clone();
+                    }
                     panel.set_chips(ModelRc::from(Rc::new(slint::VecModel::from(chips))));
-                    panel.set_count_text(footer.into());
-                    panel.set_complaining(false);
+                    if !panel.get_complaining() {
+                        panel.set_count_text(footer.into());
+                    }
                     panel.set_pinned_count(anchored.into());
                     panel.set_pinned_on(only_anchored);
                 });
@@ -1033,11 +1048,19 @@ fn spawn_counter(
     tx
 }
 
+fn day_start_of(now: i64, offset_at: impl Fn(i64) -> i64) -> i64 {
+    let offset_ms = offset_at(now) * 1_000;
+    let local_midnight = (now + offset_ms) - (now + offset_ms).rem_euclid(cp_store::query::DAY);
+    let guessed = local_midnight - offset_ms;
+    let midnight_offset_ms = offset_at(guessed) * 1_000;
+    local_midnight - midnight_offset_ms
+}
+
 fn written_filter(state: &State) -> Filter {
     let now = now_ms();
     let clock = Clock {
         now,
-        day_start: now - now.rem_euclid(cp_store::query::DAY),
+        day_start: day_start_of(now, here::utc_offset_at),
     };
     let mut written = cp_store::parse(&state.query, &clock);
     if written.broken == cp_store::Broken::Hidden {
@@ -1101,16 +1124,28 @@ pub fn busy() -> &'static str {
         "could not paste: the clipboard is busy",
     )
 }
-fn complain(ui: &Panel, said: &str) {
+fn complain(ui: &Panel, state: &Rc<RefCell<State>>, said: &str) {
+    let footer = state.borrow().footer.clone();
+    if let Ok(mut kept) = footer.lock()
+        && kept.is_empty()
+        && !ui.get_complaining()
+    {
+        *kept = ui.get_count_text().to_string();
+    }
     ui.set_count_text(said.into());
     ui.set_complaining(true);
     let weak = ui.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(2_200), move || {
-        if let Some(ui) = weak.upgrade() {
-            ui.set_complaining(false);
-            ui.invoke_reopened();
-        }
-    });
+    state.borrow().complaining.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_millis(2_200),
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_complaining(false);
+                let restored = footer.lock().map(|one| one.clone()).unwrap_or_default();
+                ui.set_count_text(restored.into());
+            }
+        },
+    );
 }
 
 fn blink(ui: &Panel) {
@@ -1164,7 +1199,7 @@ fn deliver(ui: &Panel, state: &Rc<RefCell<State>>) {
                         forward(&ui);
                         appear(&ui);
                         watch_leaving(&ui, &state);
-                        complain(&ui, said);
+                        complain(&ui, &state, said);
                     }
                 }
             }

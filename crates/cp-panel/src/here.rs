@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 pub use platform::{
     Dragged, Listening, THUMBNAILS_FILES, Watching, activated, ahead_now, capture_insisting,
-    content_of, data_dir, drag_out, dress, forward, front, ground, hand_back, host, in_front,
-    keep_awake, media_of, ocr_available, on_foreground, open_link, open_path, ours_up_front,
-    paste_into, pointer, read_stuck, rebuilds_whole, sequence, system_is_light, text_in,
-    thumb_of_file, thumbs_dir, to_clipboard, towards, unreadable, utc_offset_at, watch_start,
-    worn_sequence,
+    content_of, data_dir, drag_out, dress, first_path_in_store, forward, front, ground, hand_back,
+    host, in_front, keep_awake, media_of, ocr_available, on_foreground, open_link, open_path,
+    ours_up_front, paste_into, pointer, read_stuck, rebuilds_whole, sequence, sweep_pastes,
+    system_is_light, text_in, thumb_of_file, thumbs_dir, to_clipboard, towards, unreadable,
+    utc_offset_at, watch_start, worn_sequence,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,12 +127,26 @@ mod platform {
         cp_win_sys::clock::utc_offset_at(millis)
     }
 
+    pub fn sweep_pastes(now: std::time::SystemTime) -> usize {
+        cp_win::virtual_files::sweep_pastes(
+            &cp_win_sys::paths::pastes_dir(),
+            now,
+            cp_win::virtual_files::PASTES_KEPT_FOR,
+        )
+    }
+
+    pub fn first_path_in_store(store: &cp_store::Store, id: i64) -> Option<String> {
+        let bytes = store.payload_of(id, "CF_HDROP").ok().flatten()?;
+        cp_win::drop::paths_in(&bytes).into_iter().next()
+    }
+
     pub fn towards(ahead: isize) -> crate::landing::Towards {
         cp_win_sys::source::described(ahead).map_or(
             crate::landing::Towards::Elsewhere,
             |(process, class)| {
-                let hosts = cp_win_sys::source::hosts_a_pseudoconsole(ahead);
-                crate::landing::towards_of(&process, &class, hosts)
+                crate::landing::towards_of_lazy(&process, &class, || {
+                    cp_win_sys::source::hosts_a_pseudoconsole(ahead)
+                })
             },
         )
     }
@@ -155,7 +169,7 @@ mod platform {
         }
         starting();
         let Some(clipboard) = Clipboard::to_write() else {
-            ours();
+            abandon();
             return Landed::Nothing;
         };
         if let Some(over) = landing.only_over
@@ -177,7 +191,11 @@ mod platform {
             _ => Landed::Nothing,
         };
         drop(clipboard);
-        ours();
+        if matches!(landed, Landed::Nothing) {
+            abandon();
+        } else {
+            ours();
+        }
         landed
     }
 

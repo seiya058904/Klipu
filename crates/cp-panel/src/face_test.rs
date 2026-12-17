@@ -113,3 +113,15 @@ fn the_chosen_height_is_kept_between_one_and_three_lines() {
     assert_eq!(shut_lines_within(2), 2);
     assert_eq!(shut_lines_within(7), 3);
 }
+
+#[test]
+fn wide_cjk_text_counts_two_columns_per_character() {
+    let thirty_han = "中".repeat(30);
+    assert_eq!(
+        Face::of(&seen(Some(Kind::Text), &thirty_han)),
+        Face::Words(2),
+        "thirty CJK characters occupy 60 columns and wrap to two lines"
+    );
+    let ten_han = "中".repeat(10);
+    assert_eq!(Face::of(&seen(Some(Kind::Text), &ten_han)), Face::Words(1));
+}

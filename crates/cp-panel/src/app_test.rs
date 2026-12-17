@@ -422,3 +422,56 @@ fn deep_image_results_survive_removal_and_continue_paging_in_pairs() {
     assert_eq!(bench.panel.get_grid_lines().row_data(149), Some(149));
     assert!(bench.panel.get_cards().row_data(298).is_some());
 }
+
+#[test]
+fn local_midnight_respects_timezone_offset_and_dst_transitions() {
+    let day = cp_store::query::DAY;
+    let hour = 3_600_000i64;
+    let beijing = |_: i64| 8 * 3_600;
+    let utc_17 = 100 * day + 17 * hour;
+    assert_eq!(day_start_of(utc_17, beijing), 100 * day + 16 * hour);
+    assert_eq!(day_start_of(100 * day + 17 * hour, |_| 0), 100 * day);
+
+    let spring_forward = |millis: i64| {
+        if millis < 100 * day + 7 * hour {
+            -5 * 3_600
+        } else {
+            -4 * 3_600
+        }
+    };
+    let at_3am_edt = 100 * day + 7 * hour;
+    assert_eq!(
+        day_start_of(at_3am_edt, spring_forward),
+        100 * day + 5 * hour
+    );
+}
+
+#[test]
+fn toast_restarts_its_timer_and_restores_footer_without_triggering_refresh() {
+    let bench = bench(3);
+    *bench.app.state.borrow().footer.lock().expect("footer") = "3 项".to_owned();
+    bench.panel.set_count_text("3 项".into());
+    let generation_before = bench.app.state.borrow().generation.load(Ordering::SeqCst);
+
+    complain(&bench.panel, &bench.app.state, "first toast");
+    assert!(bench.panel.get_complaining());
+    assert_eq!(bench.panel.get_count_text().as_str(), "first toast");
+
+    tick(1_500);
+    complain(&bench.panel, &bench.app.state, "second toast");
+    tick(1_000);
+    assert!(
+        bench.panel.get_complaining(),
+        "second toast must not be cleared by the first timer"
+    );
+    assert_eq!(bench.panel.get_count_text().as_str(), "second toast");
+
+    tick(1_500);
+    assert!(!bench.panel.get_complaining());
+    assert_eq!(bench.panel.get_count_text().as_str(), "3 项");
+    assert_eq!(
+        bench.app.state.borrow().generation.load(Ordering::SeqCst),
+        generation_before,
+        "clearing a toast must not trigger a full store refresh"
+    );
+}

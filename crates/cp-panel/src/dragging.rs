@@ -37,6 +37,11 @@ fn capped(said: &str) -> String {
     out
 }
 
+fn is_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    RESERVED.iter().any(|one| stem.eq_ignore_ascii_case(one))
+}
+
 pub fn fit_for_a_file(said: &str) -> Option<String> {
     let kept: String = said
         .chars()
@@ -45,7 +50,7 @@ pub fn fit_for_a_file(said: &str) -> Option<String> {
     let squeezed = kept.split_whitespace().collect::<Vec<_>>().join(" ");
     let short = capped(&squeezed);
     let name = short.trim_end_matches(['.', ' ']).trim().to_owned();
-    if name.is_empty() || RESERVED.contains(&name.to_lowercase().as_str()) {
+    if name.is_empty() || is_reserved_name(&name) {
         return None;
     }
     Some(name)

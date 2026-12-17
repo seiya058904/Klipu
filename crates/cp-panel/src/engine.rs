@@ -114,13 +114,13 @@ fn serve(
     recheck: std::time::Duration,
     changed: &dyn Fn(i64),
 ) -> usize {
-    let mut swept = std::time::Instant::now() - SWEEPS_EVERY;
+    let mut swept: Option<std::time::Instant> = None;
     let mut rounds = 0;
     while !rest.closed() {
         rounds += 1;
-        if swept.elapsed() >= SWEEPS_EVERY {
+        if swept.is_none_or(|at| at.elapsed() >= SWEEPS_EVERY) {
             sweep(store, thumbs);
-            swept = std::time::Instant::now();
+            swept = Some(std::time::Instant::now());
         }
         if !errand(store, thumbs, changed) {
             rest.rest(recheck);
@@ -142,20 +142,27 @@ fn catch_up(store: &Store) {
         (&["video", "audio"][..], crate::media::DURATION, "media"),
     ] {
         match store.missing_meta(kinds, key, CATCH_UP) {
-            Ok(waiting) => {
-                for id in waiting {
-                    if let Err(why) = store.enqueue(id, job) {
-                        note(&format!("{id} was left without {job} queued: {why}"));
-                        break;
+            Ok(waiting) if !waiting.is_empty() => {
+                if let Err(why) = store.all_or_nothing(|| {
+                    for id in &waiting {
+                        store.enqueue(*id, job)?;
                     }
+                    Ok(())
+                }) {
+                    note(&format!("unmeasured items could not queue {job}: {why}"));
                 }
             }
+            Ok(_) => {}
             Err(why) => note(&format!("what is unmeasured could not be looked at: {why}")),
         }
     }
 }
 
 fn sweep(store: &Store, thumbs: &Path) {
+    let now = std::time::SystemTime::now();
+    let _ = crate::dragging::sweep_dragged(&crate::dragging::where_dragged_go(), now);
+    let _ = crate::opening::sweep_seen(&crate::opening::where_previews_go(), now);
+    let _ = here::sweep_pastes(now);
     let Some(dir) = here::data_dir() else {
         return;
     };
@@ -232,16 +239,12 @@ fn first_waiting(store: &Store, job: &str, at: i64) -> Option<i64> {
 
 fn thumbed(store: &Store, id: i64, at: i64, thumbs: &Path, changed: &dyn Fn(i64)) -> bool {
     let item = store.item(id).ok().flatten();
-    if let Some(sides) = item.as_ref().and_then(|one| {
-        here::content_of(one, None)
-            .image
-            .and_then(cp_core::thumbnail::size_of)
-    }) {
-        measured_sides(store, id, sides.width, sides.height);
-    }
-    let Some(png) = item.as_ref().and_then(thumb_of) else {
+    let Some((png, sides)) = item.as_ref().and_then(thumb_and_size_of) else {
         return give_up(store, id, "thumb", "the thumbnail could not be drawn", at);
     };
+    if let Some(sides) = sides {
+        measured_sides(store, id, sides.width, sides.height);
+    }
     let Some(landed) = written(thumbs, id, &png) else {
         return give_up(store, id, "thumb", "the thumbnail could not be stored", at);
     };
@@ -253,13 +256,7 @@ fn thumbed(store: &Store, id: i64, at: i64, thumbs: &Path, changed: &dyn Fn(i64)
 }
 
 fn measured(store: &Store, id: i64, at: i64, changed: &dyn Fn(i64)) -> bool {
-    let Some(path) = store
-        .item(id)
-        .ok()
-        .flatten()
-        .as_ref()
-        .and_then(crate::media::first_path_of)
-    else {
+    let Some(path) = here::first_path_in_store(store, id) else {
         return done(store, id, "media");
     };
     let said = here::media_of(std::path::Path::new(&path));
@@ -290,29 +287,26 @@ fn grouped_some(store: &Store) -> bool {
     if waiting.is_empty() {
         return false;
     }
-    for (id, kind, preview) in &waiting {
-        let key = crate::group::key_of(*kind, preview);
-        let key = if key.is_empty() {
-            crate::group::UNKNOWN
-        } else {
-            key.as_str()
-        };
-        if let Err(why) = store.set_group(*id, key) {
-            note(&format!("{id} was left without a group: {why}"));
-            return false;
+    if let Err(why) = store.all_or_nothing(|| {
+        for (id, kind, preview) in &waiting {
+            let key = crate::group::key_of(*kind, preview);
+            let key = if key.is_empty() {
+                crate::group::UNKNOWN
+            } else {
+                key.as_str()
+            };
+            store.set_group(*id, key)?;
         }
+        Ok(())
+    }) {
+        note(&format!("a batch was left without groups: {why}"));
+        return false;
     }
     true
 }
 
 fn walked(store: &Store, id: i64, at: i64, changed: &dyn Fn(i64)) -> bool {
-    let Some(path) = store
-        .item(id)
-        .ok()
-        .flatten()
-        .as_ref()
-        .and_then(crate::media::first_path_of)
-    else {
+    let Some(path) = here::first_path_in_store(store, id) else {
         return done(store, id, "folder");
     };
     let counting =
@@ -367,13 +361,16 @@ fn read_out(store: &Store, id: i64, at: i64) -> bool {
     done(store, id, "ocr")
 }
 
-fn thumb_of(item: &Item) -> Option<Vec<u8>> {
+fn thumb_and_size_of(item: &Item) -> Option<(Vec<u8>, Option<cp_core::thumbnail::Size>)> {
     let content = here::content_of(item, None);
     if let Some(image) = content.image {
-        return cp_core::thumbnail::of_image(image, cp_core::thumbnail::MAX_SIDE);
+        let (size, png) =
+            cp_core::thumbnail::of_image_with_size(image, cp_core::thumbnail::MAX_SIDE)?;
+        return Some((png, Some(size)));
     }
     let first = content.paths.first()?;
-    here::thumb_of_file(Path::new(first), SIDE)
+    let png = here::thumb_of_file(Path::new(first), SIDE)?;
+    Some((png, None))
 }
 
 fn measured_sides(store: &Store, id: i64, width: u32, height: u32) {
@@ -387,11 +384,21 @@ fn measured_sides(store: &Store, id: i64, width: u32, height: u32) {
 }
 
 fn written(dir: &Path, id: i64, png: &[u8]) -> Option<String> {
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(dir).ok()?;
     let _ = cp_store::restrict(dir, 0o700);
     let landed = dir.join(format!("{id}.png"));
-    std::fs::write(&landed, png).ok()?;
-    let _ = cp_store::restrict(&landed, 0o600);
+    let turn = TURN.fetch_add(1, Ordering::Relaxed);
+    let staging = dir.join(format!("{id}.{}.{turn}.partial", std::process::id()));
+    if std::fs::write(&staging, png).is_err() {
+        let _ = std::fs::remove_file(&staging);
+        return None;
+    }
+    let _ = cp_store::restrict(&staging, 0o600);
+    if std::fs::rename(&staging, &landed).is_err() {
+        let _ = std::fs::remove_file(&staging);
+        return None;
+    }
     Some(landed.to_string_lossy().into_owned())
 }
 
@@ -500,44 +507,17 @@ fn keep(store: &Store, item: &Item, at: i64, from: Option<&str>) -> Option<i64> 
         note("a copy with nothing readable in it was not stored, there was nothing to paste back");
         return None;
     }
-    match store.find_by_hash(item) {
-        Ok(Some(id)) => {
-            if let Err(why) = store.reactivate(id, at) {
-                note(&format!("the repeat of {id} did not rise: {why}"));
-            }
-            return Some(id);
-        }
-        Ok(None) => {}
-        Err(why) => note(&format!(
-            "whether it was already here could not be looked up: {why}"
-        )),
-    }
-    let id = match store.insert_item(&name_for(at, item), item, &preview_of(item), at) {
-        Ok(id) => id,
+    match store.record_capture(item, at, from, jobs_for(item), || {
+        let preview = preview_of(item);
+        let key = crate::group::key_of(item.kind, &preview);
+        (name_for(at, item), preview, key)
+    }) {
+        Ok(id) => Some(id),
         Err(why) => {
             note(&format!("what was copied could not be stored: {why}"));
-            return None;
-        }
-    };
-    if let Some(from) = from
-        && let Err(why) = store.set_source(id, from, at)
-    {
-        note(&format!(
-            "{id} was left not knowing where it came from: {why}"
-        ));
-    }
-    let key = crate::group::key_of(item.kind, &preview_of(item));
-    if !key.is_empty()
-        && let Err(why) = store.set_group(id, &key)
-    {
-        note(&format!("{id} was left without a group: {why}"));
-    }
-    for job in jobs_for(item) {
-        if let Err(why) = store.enqueue(id, job) {
-            note(&format!("{id} was left without {job} queued: {why}"));
+            None
         }
     }
-    Some(id)
 }
 
 fn preview_of(item: &Item) -> String {
@@ -562,7 +542,10 @@ fn name_for(at: i64, _item: &Item) -> String {
 
 fn jobs_for(item: &Item) -> &'static [&'static str] {
     match item.kind {
-        Some(Kind::Image) => &["thumb", "ocr", "media"],
+        Some(Kind::Image) if crate::media::first_path_of(item).is_some() => {
+            &["thumb", "ocr", "media"]
+        }
+        Some(Kind::Image) => &["thumb", "ocr"],
         Some(Kind::Video) => &["thumb", "media"],
         Some(Kind::Audio) => &["thumb", "media"],
         Some(Kind::Folder) if here::THUMBNAILS_FILES => &["thumb", "folder"],

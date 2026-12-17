@@ -105,7 +105,16 @@ const EDITORS: [&str; 18] = [
     "studio64",
 ];
 
+#[cfg(test)]
 pub fn towards_of(process: &str, class: &str, hosts_a_pseudoconsole: bool) -> Towards {
+    towards_of_lazy(process, class, || hosts_a_pseudoconsole)
+}
+
+pub fn towards_of_lazy(
+    process: &str,
+    class: &str,
+    hosts_a_pseudoconsole: impl FnOnce() -> bool,
+) -> Towards {
     let process = process.to_ascii_lowercase();
     if TERMINAL_CLASSES.contains(&class) || TERMINALS.contains(&process.as_str()) {
         return Towards::Terminal;
@@ -113,7 +122,10 @@ pub fn towards_of(process: &str, class: &str, hosts_a_pseudoconsole: bool) -> To
     if BROWSERS.contains(&process.as_str()) {
         return Towards::Browser;
     }
-    if hosts_a_pseudoconsole && !EDITORS.contains(&process.as_str()) {
+    if EDITORS.contains(&process.as_str()) {
+        return Towards::Elsewhere;
+    }
+    if hosts_a_pseudoconsole() {
         return Towards::Terminal;
     }
     Towards::Elsewhere

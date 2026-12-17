@@ -673,3 +673,38 @@ fn replacement_uses_the_new_time_window_for_the_remaining_pages() {
     assert_eq!(rows.loaded(), 200);
     assert!(rows.rows.borrow().iter().all(|row| row.modified_at >= 100));
 }
+
+#[test]
+fn thumb_cache_reuses_decoded_images_and_evicts_lru_and_modified_files() {
+    let dir = tempfile::tempdir().expect("dir");
+    let first = dir.path().join("1.png");
+    let second = dir.path().join("2.png");
+    let third = dir.path().join("3.png");
+    for (path, color) in [(&first, 10u8), (&second, 20u8), (&third, 30u8)] {
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([color, 100, 150, 255]))
+            .save(path)
+            .expect("png");
+    }
+    let mut cache = ThumbCache::with_limit(2);
+    assert!(cache.load(&first).is_some());
+    assert!(cache.load(&second).is_some());
+    assert_eq!(cache.len(), 2);
+    assert!(cache.load(&first).is_some());
+    assert!(cache.load(&third).is_some());
+    assert_eq!(cache.len(), 2);
+    assert!(cache.load(&dir.path().join("missing.png")).is_none());
+    cache.evict_path(&first);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn refreshing_reuses_unchanged_cards_but_expires_relative_ages() {
+    let store = store_with(4);
+    let rows = open(store.clone(), 5000);
+    let original = rows.row_data(1).unwrap();
+    store.insert_text("new", "fresh", 5001).unwrap();
+    rows.replace_from(&open(store.clone(), 6000));
+    assert_eq!(rows.cards.borrow()[2].as_ref().unwrap().id, original.id);
+    rows.replace_from(&open(store, 120001));
+    assert_ne!(rows.row_data(2).unwrap().age, original.age);
+}

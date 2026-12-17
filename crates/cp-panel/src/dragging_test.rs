@@ -118,7 +118,17 @@ fn what_a_file_system_would_refuse_never_reaches_it() {
 
 #[test]
 fn the_names_windows_keeps_for_its_devices_are_left_alone() {
-    for one in ["CON", "con", "NUL", "com1", "LPT9", "aux"] {
+    for one in [
+        "CON",
+        "con",
+        "con.txt",
+        "NUL",
+        "NUL .png",
+        "com1",
+        "COM1.backup",
+        "LPT9",
+        "aux.tar.gz",
+    ] {
         assert_eq!(
             fit_for_a_file(one).as_deref(),
             None,

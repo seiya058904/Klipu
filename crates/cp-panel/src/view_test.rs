@@ -749,7 +749,7 @@ fn a_preview_cut_at_the_limit_is_never_called_empty() {
 fn empty_lines_alone_never_promise_more_lines() {
     let mut blank = row(Some(Kind::Text));
     blank.preview = "\n\n\n".into();
-    assert_eq!(more_than_shown(&blank), "");
+    assert_eq!(more_than_shown(&blank, false), "");
 }
 
 #[test]

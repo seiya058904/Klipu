@@ -93,8 +93,15 @@ fn the_name_never_gives_away_what_was_copied() {
 fn only_what_can_be_enriched_is_queued() {
     assert_eq!(
         jobs_for(&image()),
+        ["thumb", "ocr"],
+        "a pathless screenshot gets a thumbnail and OCR without a pointless disk media job"
+    );
+    let mut image_file = files(&[r"C:\photo.png"]);
+    image_file.kind = Some(Kind::Image);
+    assert_eq!(
+        jobs_for(&image_file),
         ["thumb", "ocr", "media"],
-        "a picture gets a thumbnail, its text read, and its sides measured"
+        "an image file on disk also queues shell media measurement"
     );
     assert_eq!(jobs_for(&of_kind(Kind::Video)), ["thumb", "media"]);
     assert_eq!(

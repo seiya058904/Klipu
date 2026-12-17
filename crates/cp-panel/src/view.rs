@@ -14,7 +14,7 @@ const OPEN_AT_MOST: i32 = 7;
 pub fn lines_of(text: &str) -> i32 {
     let wanted = text
         .lines()
-        .map(|line| line.chars().count().div_ceil(PER_LINE).max(1) as i32)
+        .map(|line| crate::face::str_cols(line).div_ceil(PER_LINE).max(1) as i32)
         .sum::<i32>();
     wanted.clamp(SHUT, OPEN_AT_MOST)
 }
@@ -63,12 +63,20 @@ fn flat(text: &str) -> String {
 }
 
 fn trim_left(lead: &str) -> String {
-    let count = lead.chars().count();
-    if count <= LEAD {
+    if crate::face::str_cols(lead) <= LEAD {
         return lead.to_owned();
     }
-    let kept: String = lead.chars().skip(count - LEAD).collect();
-    format!("…{}", kept.trim_start())
+    let mut cols = 0usize;
+    let mut cut = lead.len();
+    for (at, one) in lead.char_indices().rev() {
+        let wide = crate::face::char_cols(one);
+        if cols + wide > LEAD {
+            break;
+        }
+        cols += wide;
+        cut = at;
+    }
+    format!("…{}", lead[cut..].trim_start())
 }
 
 pub fn alert_of(row: &Listed) -> &'static str {
@@ -78,7 +86,29 @@ pub fn alert_of(row: &Listed) -> &'static str {
     ""
 }
 
+#[cfg(test)]
 pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> Card {
+    card_of_with_thumb(
+        row,
+        now,
+        meta,
+        most,
+        row.thumb_path.is_some(),
+        slint::Image::default(),
+        0.0,
+    )
+}
+
+pub fn card_of_with_thumb(
+    row: &Listed,
+    now: i64,
+    meta: Option<&MetaOfOne>,
+    most: i32,
+    has_thumb: bool,
+    thumb: slint::Image,
+    room: f32,
+) -> Card {
+    let english = crate::say::in_english();
     let kind = row.kind.map(Kind::as_str).unwrap_or("text");
     let (clock, measures) = crate::media::said_in(meta);
     let link = (row.kind == Some(Kind::Link))
@@ -88,19 +118,27 @@ pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> C
     let papers = (row.kind == Some(Kind::File))
         .then(|| crate::papers::papers_of(&row.preview))
         .flatten();
-    let body = body_of(row);
+    let body = body_cow(row);
+    let squeezed = squeezed_of(&body);
     let (lead, hit, tail) = match &row.snippet {
         Some(snippet) => parts_of(&snippet.excerpt),
         None => (String::new(), String::new(), String::new()),
     };
-    let headline = headline_of(row, &body, folder.as_ref());
+    let headline = match row.kind {
+        Some(Kind::File | Kind::Folder) => match &folder {
+            Some(parts) => parts.name.clone(),
+            None => squeezed.clone(),
+        },
+        _ => squeezed.clone(),
+    };
+    let folder_said = crate::folder::said_in(meta, english);
     let knows = Knows {
         folder: folder.as_ref(),
         papers: papers.as_ref(),
         clock: &clock,
         measures: &measures,
     };
-    let aside = aside_of(row, &knows, meta);
+    let aside = aside_of_with_folder(row, &knows, &folder_said, english);
     let (headline, aside) = top_line(headline, aside, label_of(row.kind));
     let source = row.app.clone().unwrap_or_default();
     let times = if row.paste_count > 1 {
@@ -108,23 +146,55 @@ pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> C
     } else {
         String::new()
     };
-    let face = face_for(row, row.thumb_path.is_some(), most);
-    let (line_one, line_two) = crate::face::opening_of(&body);
-    let mixed_aside = match row.kind {
-        Some(Kind::Folder) => crate::folder::said_in(meta, crate::say::in_english()),
-        _ => String::new(),
+    let rgba = (row.kind == Some(Kind::Color))
+        .then(|| row.preview.lines().next().and_then(cp_core::paint::rgba_of))
+        .flatten();
+    let face = crate::face::Face::of_with_squeezed(
+        &crate::face::Seen {
+            kind: row.kind,
+            found: was_found(row),
+            thumb: has_thumb,
+            paints: rgba.is_some(),
+            body: &body,
+            most,
+        },
+        Some(&squeezed),
+    );
+    let (line_one, line_two) = if matches!(face, crate::face::Face::Block(_)) {
+        crate::face::opening_of(&body)
+    } else {
+        (String::new(), String::new())
+    };
+    let mixed_aside = if row.kind == Some(Kind::Folder) {
+        folder_said.as_str()
+    } else {
+        ""
     };
     let lines_said = match row.kind {
-        Some(Kind::Text | Kind::Code) | None => crate::face::lines_said(
-            row.preview.lines().count(),
-            face.lines(),
-            crate::say::in_english(),
-        ),
+        Some(Kind::Text | Kind::Code) | None => {
+            crate::face::lines_said(row.preview.lines().count(), face.lines(), english)
+        }
         _ => String::new(),
     };
-    let aside_said =
-        crate::face::aside_said(&[&mixed_aside, &source, &used_text(&times), &lines_said]);
-    let opened = opened_for(row, face);
+    let used = used_text(&times);
+    let aside_said = crate::face::aside_said(&[mixed_aside, &source, &used, &lines_said]);
+    let opened = crate::face::opened_of(face, &body, english);
+    let shut_px = face.shut_px();
+    let open_body = crate::face::open_body_px(face, &opened, room);
+    let open_px = if row.broken_since.is_some() {
+        crate::face::open_lost_px(open_body)
+    } else {
+        crate::face::open_px(open_body)
+    };
+    let lines = lines_of(&body);
+    let paths = paths_of(row);
+    let can_open = crate::opening::can_open(row.kind, &paths)
+        || crate::opening::can_open_link(row.kind, &row.preview);
+    let can_drag = crate::dragging::can_drag(row.kind, &paths);
+    let paint = rgba
+        .map(|said| slint::Color::from_argb_u8(said.alpha, said.red, said.green, said.blue))
+        .unwrap_or_default();
+    let paint_text = rgba.map(format_paint).unwrap_or_default();
     Card {
         opened: opened.text.into(),
         open_lines: opened.lines,
@@ -142,13 +212,13 @@ pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> C
         name: row.label.clone().unwrap_or_default().into(),
         title: label_of(row.kind).into(),
         source: source.into(),
-        times: times.clone().into(),
+        times: times.into(),
         age: age_text(now, touched_of(row)).into(),
-        lines: lines_of(&body),
-        shut_px: Default::default(),
-        open_px: Default::default(),
-        body_lines: lines_of(&body),
-        squeezed: squeezed_of(&body).into(),
+        lines,
+        shut_px,
+        open_px,
+        body_lines: lines,
+        squeezed: squeezed.into(),
         media_measures: measures.into(),
         papers_format: papers
             .as_ref()
@@ -166,7 +236,7 @@ pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> C
             .map(|one| one.parent.clone())
             .unwrap_or_default()
             .into(),
-        folder_said: crate::folder::said_in(meta, crate::say::in_english()).into(),
+        folder_said: folder_said.into(),
         link_domain: link
             .as_ref()
             .map(|one| one.domain.clone())
@@ -179,21 +249,20 @@ pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> C
             .map(|one| one.path.clone())
             .unwrap_or_default()
             .into(),
-        body: body.into(),
+        body: body.as_ref().into(),
         found: !hit.is_empty(),
         alert: alert_of(row).into(),
         lead: lead.into(),
         hit: hit.into(),
         tail: tail.into(),
         mono: matches!(row.kind, Some(Kind::Json | Kind::Code | Kind::Token)),
-        can_open: crate::opening::can_open(row.kind, &paths_of(row))
-            || crate::opening::can_open_link(row.kind, &row.preview),
-        can_drag: crate::dragging::can_drag(row.kind, &paths_of(row)),
-        paint: shown_as_colour(row).unwrap_or_default(),
-        paint_said: paint_said(row).into(),
-        paints: shown_as_colour(row).is_some(),
-        thumb: slint::Image::default(),
-        has_thumb: row.thumb_path.is_some(),
+        can_open,
+        can_drag,
+        paint,
+        paint_said: paint_text.into(),
+        paints: rgba.is_some(),
+        thumb,
+        has_thumb,
         pinned: row.pinned,
         broken: row.broken_since.is_some(),
         blank: says_nothing(row),
@@ -201,28 +270,33 @@ pub fn card_of(row: &Listed, now: i64, meta: Option<&MetaOfOne>, most: i32) -> C
 }
 
 pub fn face_for(row: &Listed, thumb: bool, most: i32) -> crate::face::Face {
+    let body = body_cow(row);
     crate::face::Face::of(&crate::face::Seen {
         kind: row.kind,
         found: was_found(row),
         thumb,
         paints: shown_as_colour(row).is_some(),
-        body: &body_of(row),
+        body: &body,
         most,
     })
 }
 
-pub fn opened_for(row: &Listed, face: crate::face::Face) -> crate::face::Opened {
-    crate::face::opened_of(face, &body_of(row), crate::say::in_english())
-}
-
 pub fn mixed_open_px(row: &Listed, thumb: bool, room: f32, most: i32) -> f32 {
-    let face = face_for(row, thumb, most);
-    let opened = opened_for(row, face);
-    let body = crate::face::open_body_px(face, &opened, room);
+    let body = body_cow(row);
+    let face = crate::face::Face::of(&crate::face::Seen {
+        kind: row.kind,
+        found: was_found(row),
+        thumb,
+        paints: shown_as_colour(row).is_some(),
+        body: &body,
+        most,
+    });
+    let opened = crate::face::opened_of(face, &body, crate::say::in_english());
+    let open_body = crate::face::open_body_px(face, &opened, room);
     if row.broken_since.is_some() {
-        crate::face::open_lost_px(body)
+        crate::face::open_lost_px(open_body)
     } else {
-        crate::face::open_px(body)
+        crate::face::open_px(open_body)
     }
 }
 
@@ -230,16 +304,6 @@ pub fn folder_of(row: &Listed) -> Option<crate::folder::Parts> {
     matches!(row.kind, Some(Kind::Folder | Kind::File))
         .then(|| crate::folder::parts_of(&row.preview))
         .flatten()
-}
-
-pub fn headline_of(row: &Listed, body: &str, folder: Option<&crate::folder::Parts>) -> String {
-    match row.kind {
-        Some(Kind::File | Kind::Folder) => match folder {
-            Some(parts) => parts.name.clone(),
-            None => squeezed_of(body),
-        },
-        _ => squeezed_of(body),
-    }
 }
 
 pub fn touched_of(row: &Listed) -> i64 {
@@ -278,7 +342,12 @@ pub struct Knows<'a> {
     pub measures: &'a str,
 }
 
-pub fn aside_of(row: &Listed, knows: &Knows<'_>, meta: Option<&MetaOfOne>) -> String {
+fn aside_of_with_folder(
+    row: &Listed,
+    knows: &Knows<'_>,
+    folder_said: &str,
+    english: bool,
+) -> String {
     let Knows {
         folder,
         papers,
@@ -303,23 +372,20 @@ pub fn aside_of(row: &Listed, knows: &Knows<'_>, meta: Option<&MetaOfOne>) -> St
         }
         Some(Kind::Folder) => {
             let parent = folder.map(|one| one.parent.as_str()).unwrap_or_default();
-            joined(&[
-                parent.trim_end_matches(['\\', '/']),
-                &crate::folder::said_in(meta, crate::say::in_english()),
-            ])
+            joined(&[parent.trim_end_matches(['\\', '/']), folder_said])
         }
-        Some(Kind::Text | Kind::Code) => more_than_shown(row),
+        Some(Kind::Text | Kind::Code) => more_than_shown(row, english),
         _ => String::new(),
     }
 }
 
-fn more_than_shown(row: &Listed) -> String {
+fn more_than_shown(row: &Listed, english: bool) -> String {
     let lines = row.preview.lines().count();
     if lines <= 1 || says_nothing(row) {
         return String::new();
     }
     let rest = lines - 1;
-    if crate::say::in_english() {
+    if english {
         format!("+{rest} more lines")
     } else {
         format!("还有 {rest} 行")
@@ -353,14 +419,7 @@ pub fn shown_as_colour(row: &Listed) -> Option<slint::Color> {
     ))
 }
 
-pub fn paint_said(row: &Listed) -> String {
-    let Some(said) = row
-        .kind
-        .filter(|kind| *kind == Kind::Color)
-        .and_then(|_| cp_core::paint::rgba_of(row.preview.lines().next()?))
-    else {
-        return String::new();
-    };
+fn format_paint(said: cp_core::paint::Rgba) -> String {
     if said.alpha == 255 {
         format!("rgb({}, {}, {})", said.red, said.green, said.blue)
     } else {
@@ -372,6 +431,15 @@ pub fn paint_said(row: &Listed) -> String {
             f32::from(said.alpha) / 255.0
         )
     }
+}
+
+#[cfg(test)]
+pub fn paint_said(row: &Listed) -> String {
+    row.kind
+        .filter(|kind| *kind == Kind::Color)
+        .and_then(|_| cp_core::paint::rgba_of(row.preview.lines().next()?))
+        .map(format_paint)
+        .unwrap_or_default()
 }
 
 pub fn squeezed_of(text: &str) -> String {
@@ -394,12 +462,19 @@ pub fn squeezed_of(text: &str) -> String {
     out
 }
 
-pub fn body_of(row: &Listed) -> String {
+pub fn body_cow(row: &Listed) -> std::borrow::Cow<'_, str> {
     match &row.snippet {
-        Some(snippet) => snippet.excerpt.plain(),
-        None if says_nothing(row) => nothing_visible_in(crate::say::in_english()).to_owned(),
-        None => row.preview.clone(),
+        Some(snippet) => std::borrow::Cow::Owned(snippet.excerpt.plain()),
+        None if says_nothing(row) => {
+            std::borrow::Cow::Borrowed(nothing_visible_in(crate::say::in_english()))
+        }
+        None => std::borrow::Cow::Borrowed(&row.preview),
     }
+}
+
+#[cfg(test)]
+pub fn body_of(row: &Listed) -> String {
+    body_cow(row).into_owned()
 }
 
 pub fn nothing_visible_in(english: bool) -> &'static str {
@@ -642,6 +717,8 @@ pub fn dress_words(ui: &crate::Panel) {
     words.set_pin(crate::say::pick("置顶", "pin").into());
     words.set_unpin(crate::say::pick("取消置顶", "unpin").into());
     words.set_remove(crate::say::pick("删除", "delete").into());
+    words.set_settings(crate::say::pick("设置", "Settings").into());
+    words.set_clear_filters(crate::say::pick("清除筛选", "Clear filters").into());
 }
 
 #[cfg(test)]

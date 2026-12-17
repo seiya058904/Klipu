@@ -1,12 +1,73 @@
 use crate::Card;
-use crate::view::card_of;
+use crate::view::card_of_with_thumb;
 use cp_store::{Cursor, Filter, Listed, Store};
 use slint::{Model, ModelNotify, ModelTracker};
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::SystemTime;
 
 pub const PAGE: usize = 120;
 const AHEAD: usize = 40;
+const THUMB_CACHE_LIMIT: usize = 96;
+
+#[derive(PartialEq, Eq)]
+struct ThumbKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+pub struct ThumbCache {
+    entries: Vec<(ThumbKey, slint::Image)>,
+    limit: usize,
+}
+
+impl Default for ThumbCache {
+    fn default() -> Self {
+        Self::with_limit(THUMB_CACHE_LIMIT)
+    }
+}
+
+impl ThumbCache {
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(limit.min(THUMB_CACHE_LIMIT)),
+            limit: limit.max(1),
+        }
+    }
+
+    pub fn load(&mut self, path: &Path) -> Option<slint::Image> {
+        let meta = std::fs::metadata(path).ok()?;
+        let key = ThumbKey {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if let Some(pos) = self.entries.iter().position(|(kept, _)| kept == &key) {
+            let entry = self.entries.remove(pos);
+            let image = entry.1.clone();
+            self.entries.push(entry);
+            return Some(image);
+        }
+        let image = slint::Image::load_from_path(path).ok()?;
+        self.entries.retain(|(kept, _)| kept.path != key.path);
+        if self.entries.len() >= self.limit {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, image.clone()));
+        Some(image)
+    }
+
+    pub fn evict_path(&mut self, path: &Path) {
+        self.entries.retain(|(kept, _)| kept.path != path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Metrics {
@@ -96,8 +157,10 @@ pub struct Rows {
     store: Rc<Store>,
     filter: RefCell<Filter>,
     now: Cell<i64>,
+    english: Cell<bool>,
     metrics: Metrics,
     clock: Option<Clock>,
+    thumbs: Rc<RefCell<ThumbCache>>,
     rows: RefCell<Vec<Listed>>,
     meta: RefCell<cp_store::MetaByItem>,
     cards: RefCell<Vec<Option<Card>>>,
@@ -113,6 +176,7 @@ pub struct Rows {
 }
 
 impl Rows {
+    #[cfg(test)]
     pub fn open(
         store: Rc<Store>,
         filter: Filter,
@@ -120,12 +184,32 @@ impl Rows {
         metrics: Metrics,
         clock: Option<Clock>,
     ) -> Rc<Self> {
+        Self::open_with_thumbs(
+            store,
+            filter,
+            now,
+            metrics,
+            clock,
+            Rc::new(RefCell::new(ThumbCache::default())),
+        )
+    }
+
+    pub fn open_with_thumbs(
+        store: Rc<Store>,
+        filter: Filter,
+        now: i64,
+        metrics: Metrics,
+        clock: Option<Clock>,
+        thumbs: Rc<RefCell<ThumbCache>>,
+    ) -> Rc<Self> {
         let rows = Rc::new(Self {
             store,
             filter: RefCell::new(filter),
             now: Cell::new(now),
+            english: Cell::new(crate::say::in_english()),
             metrics,
             clock,
+            thumbs,
             rows: RefCell::new(Vec::new()),
             meta: RefCell::new(cp_store::MetaByItem::new()),
             cards: RefCell::new(Vec::new()),
@@ -193,60 +277,114 @@ impl Rows {
     }
 
     pub fn replace_from(&self, next: &Self) {
-        let wanted = next.rows.borrow().clone();
+        let wanted = next.rows.borrow();
+        let old = self.rows.replace(wanted.clone());
+        let old_meta = self.meta.replace(next.meta.borrow().clone());
+        let mut previous = self.cards.take();
+        let positions: std::collections::HashMap<_, _> =
+            old.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        let same_language = self.english.replace(next.english.get()) == next.english.get();
         *self.filter.borrow_mut() = next.filter.borrow().clone();
         self.now.set(next.now.get());
-        *self.meta.borrow_mut() = next.meta.borrow().clone();
         self.open.set(None);
-        let kept: std::collections::HashSet<i64> = wanted.iter().map(|row| row.id).collect();
-        for index in (0..self.loaded()).rev() {
-            if self.id_at(index).is_some_and(|id| !kept.contains(&id)) {
-                self.rows.borrow_mut().remove(index);
-                self.reset_measures();
-                self.notify.row_removed(index, 1);
-            }
-        }
+        let missing = self.thumbless.take();
+        let len = wanted.len();
+        let prefix = old
+            .iter()
+            .zip(wanted.iter())
+            .take_while(|(a, b)| a.id == b.id)
+            .count();
+        let mut changed = Vec::new();
+        let mut cards = Vec::with_capacity(wanted.len());
+        let meta = self.meta.borrow();
         for (index, row) in wanted.iter().enumerate() {
-            if self.id_at(index) == Some(row.id) {
-                continue;
+            let aligned = if index < prefix {
+                Some(index)
+            } else {
+                (index + old.len())
+                    .checked_sub(len)
+                    .filter(|&at| at >= prefix)
+            };
+            let mut dirty = aligned.is_some_and(|at| {
+                old[at] != *row
+                    || old_meta.get(&row.id) != meta.get(&row.id)
+                    || !same_language
+                    || previous[at].is_some()
+                    || missing.contains(&at)
+            });
+            let cached = positions.get(&row.id).and_then(|&was| {
+                if !same_language
+                    || old[was] != *row
+                    || missing.contains(&was)
+                    || old_meta.get(&row.id) != meta.get(&row.id)
+                {
+                    return None;
+                }
+                let card = previous[was].take()?;
+                let heads = self.heads(&wanted, index);
+                if card.heads_group != heads || !self.fresh_labels(&card, row, heads) {
+                    return None;
+                }
+                dirty = aligned.is_some_and(|at| at != was);
+                Some(card)
+            });
+            if dirty {
+                changed.push(index);
             }
-            if let Some(was) = self.index_of(row.id) {
-                self.rows.borrow_mut().remove(was);
-                self.reset_measures();
-                self.notify.row_removed(was, 1);
-            }
-            self.rows.borrow_mut().insert(index, row.clone());
-            self.reset_measures();
-            self.notify.row_added(index, 1);
+            cards.push(cached);
         }
-        let removed = self.loaded().saturating_sub(wanted.len());
-        *self.rows.borrow_mut() = wanted;
-        self.reset_measures();
-        if removed > 0 {
-            self.notify.row_removed(self.loaded(), removed);
+        drop(meta);
+        *self.cards.borrow_mut() = cards;
+        if self.metrics.shut_lines == next.metrics.shut_lines
+            && self.metrics.head == next.metrics.head
+        {
+            self.tops.borrow_mut().clone_from(&next.tops.borrow());
+        } else {
+            self.rebuild_tops();
         }
         *self.next.borrow_mut() = next.next.borrow().clone();
         self.exhausted.set(next.exhausted.get());
-        for index in 0..self.loaded() {
+        drop(wanted);
+        if len > old.len() {
+            self.notify.row_added(prefix, len - old.len());
+        } else if len < old.len() {
+            self.notify.row_removed(prefix, old.len() - len);
+        }
+        for index in changed {
             self.notify.row_changed(index);
         }
         self.grid_notify.reset();
+    }
+
+    fn fresh_labels(&self, card: &Card, row: &Listed, heads: bool) -> bool {
+        let now = self.now.get();
+        let touched = crate::view::touched_of(row);
+        if let Some(offset) = self.time_offset() {
+            let english = self.english.get();
+            card.age.as_str()
+                == crate::age::age_in_group(now, touched, offset(now), offset(touched), english)
+                && (!heads
+                    || card.group_said.as_str()
+                        == crate::age::when_said(self.when(row, offset), english))
+        } else {
+            card.age.as_str() == crate::age::age_text(now, touched)
+                && (!heads || card.group_said.as_str() == row.group)
+        }
     }
 
     pub fn grid_tracker(&self) -> &dyn ModelTracker {
         &self.grid_notify
     }
 
-    fn reset_measures(&self) {
-        *self.cards.borrow_mut() = vec![None; self.loaded()];
-        self.thumbless.borrow_mut().clear();
+    fn rebuild_tops(&self) {
         let rows = self.rows.borrow();
         let mut tops = self.tops.borrow_mut();
         tops.clear();
+        tops.reserve(rows.len() + 1);
         tops.push(0.0);
         let mut at = 0.0;
-        for (index, row) in rows.iter().enumerate() {
-            at += self.height_at(index, row);
+        for index in 0..rows.len() {
+            at += self.height_at_in(&rows, index);
             tops.push(at);
         }
     }
@@ -272,6 +410,17 @@ impl Rows {
                 Ok(found) => self.meta.borrow_mut().extend(found),
                 Err(why) => crate::note::note(&format!("{id} kept its old measures: {why}")),
             }
+        }
+        let old_thumb = self
+            .rows
+            .borrow()
+            .get(index)
+            .and_then(|row| row.thumb_path.clone());
+        if let Some(old) = old_thumb {
+            self.thumbs.borrow_mut().evict_path(Path::new(&old));
+        }
+        if let Some(new) = &thumb {
+            self.thumbs.borrow_mut().evict_path(Path::new(new));
         }
         if let Some(row) = self.rows.borrow_mut().get_mut(index) {
             row.thumb_path = thumb;
@@ -320,21 +469,26 @@ impl Rows {
         self.mixed_open(row, thumb) + head
     }
 
-    fn mixed_open(&self, row: &Listed, thumb: bool) -> f32 {
+    fn room_for(&self, kind: Option<cp_core::kind::Kind>) -> f32 {
         use cp_core::kind::Kind;
-        let room = match row.kind {
+        match kind {
             Some(Kind::Folder) => self.metrics.body_folder,
-            Some(Kind::File) => self.metrics.body_papers,
-            Some(Kind::Video | Kind::Audio) => self.metrics.body_papers,
+            Some(Kind::File | Kind::Video | Kind::Audio) => self.metrics.body_papers,
             _ => 0.0,
-        };
-        crate::view::mixed_open_px(row, thumb, room, self.metrics.shut_lines)
+        }
+    }
+
+    fn mixed_open(&self, row: &Listed, thumb: bool) -> f32 {
+        crate::view::mixed_open_px(row, thumb, self.room_for(row.kind), self.metrics.shut_lines)
     }
 
     fn base_of(&self, index: usize) -> f32 {
         let rows = self.rows.borrow();
-        rows.get(index)
-            .map_or(self.metrics.plain, |row| self.height_at(index, row))
+        if index < rows.len() {
+            self.height_at_in(&rows, index)
+        } else {
+            self.metrics.plain
+        }
     }
 
     pub fn span_of(&self, index: usize) -> Option<(f32, f32)> {
@@ -344,31 +498,17 @@ impl Rows {
         Some((top, next - top))
     }
 
-    fn height_at(&self, index: usize, row: &Listed) -> f32 {
+    fn height_at_in(&self, rows: &[Listed], index: usize) -> f32 {
+        let Some(row) = rows.get(index) else {
+            return self.metrics.plain;
+        };
         let alive = row.thumb_path.is_some() && !self.thumbless.borrow().contains(&index);
-        let shut = self.shut_of(index, alive);
-        let rows = self.rows.borrow();
-        if self.heads(&rows, index) {
+        let shut = crate::view::face_for(row, alive, self.metrics.shut_lines).shut_px();
+        if self.heads(rows, index) {
             shut + self.metrics.head
         } else {
             shut
         }
-    }
-
-    fn shut_of(&self, index: usize, has_thumb: bool) -> f32 {
-        let rows = self.rows.borrow();
-        let Some(row) = rows.get(index) else {
-            return self.metrics.plain;
-        };
-        crate::view::face_for(row, has_thumb, self.metrics.shut_lines).shut_px()
-    }
-
-    fn open_of_row_with(&self, index: usize, has_thumb: bool) -> f32 {
-        let rows = self.rows.borrow();
-        let Some(row) = rows.get(index) else {
-            return self.metrics.plain;
-        };
-        self.mixed_open(row, has_thumb)
     }
 
     fn resize(&self, index: usize, height: f32) {
@@ -421,7 +561,7 @@ impl Rows {
             let mut tops = self.tops.borrow_mut();
             let mut at = tops.last().copied().unwrap_or(0.0);
             for index in start..rows.len() {
-                at += self.height_at(index, &rows[index]);
+                at += self.height_at_in(&rows, index);
                 tops.push(at);
             }
         }
@@ -461,15 +601,23 @@ impl Rows {
         let row = rows.get(index)?;
         let row_wanted_a_thumb = row.thumb_path.is_some();
         let heads = self.heads(&rows, index);
-        let without_thumb = if heads { self.metrics.head } else { 0.0 }
-            + if self.open.get() == Some(index) {
-                self.mixed_open(row, false)
-            } else {
-                crate::view::face_for(row, false, self.metrics.shut_lines).shut_px()
-            };
+        let loaded_thumb = row
+            .thumb_path
+            .as_deref()
+            .and_then(|path| self.thumbs.borrow_mut().load(Path::new(path)));
+        let has_thumb = loaded_thumb.is_some();
+        let room = self.room_for(row.kind);
         let meta = self.meta.borrow();
         let now = self.now.get();
-        let mut card = card_of(row, now, meta.get(&row.id), self.metrics.shut_lines);
+        let mut card = card_of_with_thumb(
+            row,
+            now,
+            meta.get(&row.id),
+            self.metrics.shut_lines,
+            has_thumb,
+            loaded_thumb.unwrap_or_default(),
+            room,
+        );
         drop(meta);
         let english = crate::say::in_english();
         if let Some(offset) = self.time_offset() {
@@ -485,29 +633,17 @@ impl Rows {
             card.heads_group = true;
             card.group_said = row.group.clone().into();
         }
-        if let Some(path) = &row.thumb_path
-            && let Ok(image) = slint::Image::load_from_path(std::path::Path::new(path))
-        {
-            card.thumb = image;
-        } else {
-            card.has_thumb = false;
-            let face = crate::view::face_for(row, false, self.metrics.shut_lines);
-            let opened = crate::view::opened_for(row, face);
-            card.face = face.as_str().into();
-            card.shut_lines = face.lines();
-            card.opened = opened.text.into();
-            card.open_lines = opened.lines;
-            card.more_said = opened.more.into();
-        }
+        let target_height = if heads { self.metrics.head } else { 0.0 }
+            + if self.open.get() == Some(index) {
+                card.open_px
+            } else {
+                card.shut_px
+            };
         drop(rows);
-        if !card.has_thumb {
-            if row_wanted_a_thumb {
-                self.thumbless.borrow_mut().insert(index);
-            }
-            self.resize(index, without_thumb);
+        if row_wanted_a_thumb && !has_thumb {
+            self.thumbless.borrow_mut().insert(index);
+            self.resize(index, target_height);
         }
-        card.shut_px = self.shut_of(index, card.has_thumb);
-        card.open_px = self.open_of_row_with(index, card.has_thumb);
         if let Some(slot) = self.cards.borrow_mut().get_mut(index) {
             *slot = Some(card.clone());
         }

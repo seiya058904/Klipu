@@ -106,14 +106,25 @@ fn scroll(
             *last.borrow_mut() = now;
             intervals.borrow_mut().push(gap);
             if let Some(ui) = ui.upgrade() {
-                ui.set_scroll_y(ui.get_scroll_y() - SCROLL_STEP);
+                if over == "image" {
+                    ui.set_grid_scroll_y(ui.get_grid_scroll_y() - SCROLL_STEP);
+                } else {
+                    ui.set_scroll_y(ui.get_scroll_y() - SCROLL_STEP);
+                }
             }
             if started.elapsed() >= SCROLL_FOR {
                 timer.stop();
                 let samples: Vec<f64> = intervals.borrow().iter().skip(1).copied().collect();
                 let rows = ui
                     .upgrade()
-                    .map(|ui| (-ui.get_scroll_y() / ROW_PITCH) as i64)
+                    .map(|ui| {
+                        let y = if over == "image" {
+                            ui.get_grid_scroll_y()
+                        } else {
+                            ui.get_scroll_y()
+                        };
+                        (-y / ROW_PITCH) as i64
+                    })
                     .unwrap_or(0);
                 report("scroll", over, samples.len(), rows, &samples);
                 if let Some(then) = then.borrow_mut().take() {

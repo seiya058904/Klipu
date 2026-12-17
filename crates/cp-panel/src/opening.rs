@@ -37,13 +37,20 @@ pub fn can_open(kind: Option<Kind>, paths: &[String]) -> bool {
 
 pub fn a_link_worth_opening(said: &str) -> Option<&str> {
     let said = said.trim();
-    if said.chars().any(char::is_whitespace) {
+    if said.len() <= 8
+        || said
+            .chars()
+            .any(|one| one.is_whitespace() || one.is_control())
+    {
         return None;
     }
-    let lower = said.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        .then_some(said)
-        .filter(|one| one.len() > 8)
+    let http = said
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    let https = said
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+    (http || https).then_some(said)
 }
 
 pub fn extension_of(bytes: &[u8]) -> Option<&'static str> {
